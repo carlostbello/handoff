@@ -942,7 +942,7 @@ export class Engine {
 const HELP = `**/handoff**: send this session's work to the host, where T3 Code finishes it and results come back here.
 
 - \`/handoff <instructions>\`: hand off with instructions (empty = continue what we were doing)
-- Name models in plain words: \`/handoff continue with opus, have fable and astra subagents review the plan, then execute with 6.1 sol\`. The first model named outside a subagent phrase leads; the others are used for the steps you name them for. The host only accepts models it allows (\`handoff-daemon models\` there).
+- Name models in plain words: \`/handoff continue with opus, have fable and astra subagents review the plan, then execute with 6.1 sol\`. The first model named outside a subagent phrase leads; the others are used for the steps you name them for. Any model T3 offers on the host works (\`handoff-daemon models\` there lists them).
 - \`/handoff --model <name|provider/model> <instructions>\`: set the lead model explicitly (e.g. \`opus\` or \`claudeAgent/claude-opus-5-5:effort=high\`)
 - \`/handoff --branch ...\`: keep the result on its own branch instead of fast-forwarding yours
 - Follow up by running \`/handoff <message>\` again in the same session: it continues the same T3 thread. Replies you give the agent directly in T3 come back here too.
@@ -1038,7 +1038,7 @@ export function parseHandoffArgs(text: string): HandoffOptions & { instructions:
 }
 
 const CLIENT_SETTING_HELP: Record<keyof ClientSettings, string> = {
-  model: "Lead model for your handoffs: a short name like `opus` or `<provider>/<model>[:option=value,...]`; `default` lets the host decide. Must be allowed on the host.",
+  model: "Lead model for your handoffs: a short name like `opus` or `<provider>/<model>[:option=value,...]`; `default` lets the host decide.",
   apply: "`auto` fast-forwards your branch when it hasn't moved; `branch` always leaves results on their own branch.",
   resume: "`true` lets the local agent respond when a result arrives; `false` just adds the result to the session.",
   transcriptChars: "Most characters of session transcript sent with a handoff.",

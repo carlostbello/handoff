@@ -238,18 +238,20 @@ On the host: `handoff-daemon status | config | models | devices | revoke <device
 
 ## Choosing models
 
-The host decides which models handoffs may use:
+Every model T3 Code offers on the host can be used in a handoff, as the lead or as a subagent, with nothing to configure. When T3 gains a model, handoffs can use it straight away.
+
+These host settings are optional:
 
 | Setting | Meaning |
 |---|---|
 | `model` | Default lead model. If unset, handoffs use T3's default for the project. |
-| `leadModels` | Other models a handoff may choose as its lead. |
-| `subagentModels` | Models the agent may delegate subtasks to, via T3's `delegate_task`. |
+| `leadModels`, `subagentModels` | Models to prefer. They win short names they share with other models, and `subagentModels` are listed first to the agent. |
+| `allModels` | `true` (default) allows every model T3 offers. `false` limits handoffs to `model`, `leadModels` and `subagentModels`. |
 | `aliases` | Optional nicknames, e.g. `config set alias.big claudeAgent/claude-opus-5-5`. |
 
 **Model specs.** Models are written as `<provider>/<model>[:option=value,...]`, for example `claudeAgent/claude-opus-5-5` or `codex/gpt-6-astra:reasoningEffort=high`. Options such as effort set in the config apply wherever that model is used.
 
-**Short names.** You don't have to type full specs in requests. Short names are derived from each allowed model's id, so `claude-opus-5-5` answers to `opus` and `opus 5.5`, and `gpt-6.1-sol` answers to `6.1 sol` and `sol`. If two allowed models share a name, the first one listed wins: `model`, then `leadModels`, then `subagentModels`. `handoff-daemon models` shows which names each allowed model answers to.
+**Short names.** You don't have to type full specs in requests. Short names are derived from each model's id, so `claude-opus-5-5` answers to `opus` and `opus 5.5`, and `gpt-6.1-sol` answers to `6.1 sol` and `sol`. If two models share a name, the first one listed wins: `model`, then `leadModels`, then `subagentModels`, then the rest in T3's order. The others are reachable by a more specific name, such as `6.2 sol`, or by provider, such as `antigravity opus`. Models with generic names answer only to qualified names: `grok/grok-build` is `grok build`, and `kiro/default` is `kiro`. `handoff-daemon models` shows which names each allowed model answers to.
 
 **Naming models in a request.** Name models in plain words:
 
@@ -259,9 +261,9 @@ The host decides which models handoffs may use:
 
 - **The lead model** is the first allowed lead model you name outside a subagent phrase ("spin up…", "…subagents", "delegate…", "reviewers"). Here that's opus.
 - **The other models you name** are given to the agent with their exact IDs, along with the step you named each one for. The agent runs each of those steps with `delegate_task`: here, fable and astra review the plan, and 6.1 sol does the build.
-- **Models the host doesn't allow** aren't recognised, and the agent is told to use only the allowed ones.
+- **With `allModels` off,** models the host doesn't list aren't used. The model notice says so, and the agent says which listed model it used instead.
 - **What the host picked** comes back as a toast as soon as the job starts, for example `Lead model: claudeAgent/claude-opus-5-5 (named in your request). Models named for steps: fable → …`.
-- **`--model <name|spec>` overrides the lead.** It must be the default or one of the `leadModels`, or the handoff fails with the list of allowed models.
+- **`--model <name|spec>` overrides the lead.** It can name any model T3 offers. With `allModels` off, it must be the default or one of the `leadModels`.
 
 ## Configuration
 

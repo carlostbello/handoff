@@ -5,7 +5,7 @@ import { execFile } from "node:child_process"
 import { promisify } from "node:util"
 import { createInterface } from "node:readline/promises"
 import { HostClient, fingerprint, formatModelSpec, generateKeyPair, parseModelSpec, type ModelSelection } from "@handoff/shared"
-import { displayAliases } from "./models.js"
+import { modelTable, sayNames } from "./models.js"
 import { CONFIG_PATH, STATE_PATH, defaultConfig, loadConfig, loadDevices, readJson, saveConfig, saveDevices, type DaemonConfig } from "./config.js"
 import { Runner } from "./runner.js"
 import { SETTINGS, applySetting, describeSettings, editList, isSettingKey, setAlias } from "./settings.js"
@@ -155,21 +155,24 @@ async function main(): Promise<void> {
           console.log(`  ${provider.providerInstanceId}/${m.id}${opts ? `   options: ${opts}` : ""}`)
         }
       }
+      const catalog = providers.flatMap((p) => p.models.map((m) => ({ instanceId: p.providerInstanceId, model: m.id })))
+      const { all, table } = modelTable(config, catalog)
       const roles = (s: ModelSelection) =>
-        [
+        config.allModels !== false
+          ? config.model && sameModel(config.model, s) ? "default lead" : "lead, subagent"
+          : [
           config.model && sameModel(config.model, s) ? "default lead" : "",
           config.leadModels.some((l) => sameModel(l, s)) ? "lead" : "",
           config.subagentModels.some((l) => sameModel(l, s)) ? "subagent" : "",
         ].filter(Boolean).join(", ")
-      const allowed = [...(config.model ? [config.model] : []), ...config.leadModels, ...config.subagentModels].filter(
-        (s, i, all) => all.findIndex((t) => sameModel(s, t)) === i,
+      console.log(
+        config.allModels === false
+          ? `\nAllowed in handoffs: only the listed models (config set allModels true allows all):`
+          : `\nAllowed in handoffs: every model above. Listed models come first for shared names:`,
       )
-      console.log(`\nAllowed in handoffs (handoff-daemon config to change):`)
-      if (!allowed.length) console.log("  (none configured; handoffs use T3's project default)")
-      for (const s of allowed) {
-        const aliases = displayAliases(s)
-        const nick = Object.entries(config.aliases).filter(([, spec]) => sameModel(parseModelSpec(spec), s)).map(([n]) => n)
-        console.log(`  ${formatModelSpec(s).padEnd(44)} ${roles(s).padEnd(26)} say: ${[...nick, ...aliases].map((a) => `"${a}"`).join(", ")}`)
+      if (!all.length) console.log("  (none; handoffs use T3's project default)")
+      for (const s of all) {
+        console.log(`  ${formatModelSpec(s).padEnd(44)} ${roles(s).padEnd(26)} say: ${sayNames(table, s).map((a) => `"${a}"`).join(", ")}`)
       }
       break
     }

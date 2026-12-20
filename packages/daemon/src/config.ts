@@ -39,6 +39,8 @@ export interface DaemonConfig {
   leadModels: ModelSelection[]
   /** Models the agent may delegate subtasks to with T3's delegate_task. */
   subagentModels: ModelSelection[]
+  /** Allow every model T3 offers, not just the lists above (which then only set the default and name priority). */
+  allModels: boolean
   /** Extra names for models, e.g. { "big brain": "claudeAgent/claude-opus-5-5" }. Short names are derived automatically. */
   aliases: Record<string, string>
   runtimeMode: RuntimeMode
@@ -63,6 +65,7 @@ export function defaultConfig(): Omit<DaemonConfig, "relayUrl" | "hostToken" | "
     model: null,
     leadModels: [],
     subagentModels: [],
+    allModels: true,
     aliases: {},
     runtimeMode: "full-access",
     interactionMode: "default",

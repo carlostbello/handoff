@@ -56,18 +56,39 @@ describe("model mentions", () => {
   it("validates --model against the allowed leads", () => {
     expect(resolveModels(policy, "x", "opus").lead?.model).toBe("claude-opus-5-5")
     expect(resolveModels(policy, "x", "claudeAgent/claude-opus-5-5:effort=high").lead?.options).toEqual({ effort: "high" })
-    expect(() => resolveModels(policy, "x", "fable")).toThrow(/isn't allowed as the lead/)
+    expect(() => resolveModels({ ...policy, allModels: false }, "x", "fable")).toThrow(/isn't allowed as the lead/)
+    expect(resolveModels(policy, "x", "fable").lead?.model).toBe("claude-fable-5-1") // every allowed model may lead by default
     expect(() => resolveModels(policy, "x", "codex/gpt-9")).toThrow(/isn't allowed/)
   })
 
   it("reports a model T3 offers but the host doesn't allow, instead of ignoring it", () => {
     const catalog = [m("codex/gpt-6-astra"), m("codex/gpt-6-luna"), m("claudeAgent/claude-opus-5-5")]
-    const r = resolveModels(policy, "use Opus to judge it, and use Luna subagents to research it", undefined, catalog)
+    const closed = { ...policy, allModels: false }
+    const r = resolveModels(closed, "use Opus to judge it, and use Luna subagents to research it", undefined, catalog)
     expect(r.lead?.model).toBe("claude-opus-5-5")
     expect(r.notAllowed).toEqual([{ selection: m("codex/gpt-6-luna"), mentionedAs: ["luna"] }])
     expect(describeResolution(r)).toMatch(/Not allowed on this host.*luna \(codex\/gpt-6-luna\).*config add subagentModels codex\/gpt-6-luna/)
     // Allowed models and words that aren't models are not reported.
-    expect(resolveModels(policy, "have astra review it", undefined, catalog).notAllowed).toBeUndefined()
-    expect(resolveModels({ ...policy, subagentModels: [...policy.subagentModels, m("codex/gpt-6-luna")] }, "use luna subagents", undefined, catalog).mentioned[0]?.selection.model).toBe("gpt-6-luna")
+    expect(resolveModels(closed, "have astra review it", undefined, catalog).notAllowed).toBeUndefined()
+    expect(resolveModels({ ...closed, subagentModels: [...policy.subagentModels, m("codex/gpt-6-luna")] }, "use luna subagents", undefined, catalog).mentioned[0]?.selection.model).toBe("gpt-6-luna")
+  })
+
+  it("allows every model T3 offers by default, with configured models first for shared names", () => {
+    const catalog = [m("codex/gpt-6.2-sol"), m("codex/gpt-6-luna"), m("antigravity/claude-opus-5-5"), m("grok/grok-build"), m("kiro/default"), m("antigravity/gemini-3.8-flash")]
+    const r = resolveModels(policy, "use Luna subagents to research it, then finish with 6.2 sol", undefined, catalog)
+    expect(r.notAllowed).toBeUndefined()
+    expect(r.lead?.model).toBe("gpt-6.2-sol")
+    expect(r.mentioned.map((x) => x.selection.model)).toEqual(["gpt-6-luna"])
+    expect(r.others?.map((s) => s.model)).toEqual(expect.arrayContaining(["claude-opus-5-5", "grok-build", "default", "gemini-3.8-flash"]))
+    // Shared names go to the host's own list; the catalog copy is reachable by provider.
+    expect(resolveModels(policy, "do it with opus", undefined, catalog).lead).toEqual(m("claudeAgent/claude-opus-5-5"))
+    expect(resolveModels(policy, "do it with antigravity opus", undefined, catalog).lead).toEqual(m("antigravity/claude-opus-5-5"))
+    expect(resolveModels(policy, "have sol subagents check it", undefined, catalog).mentioned[0]!.selection.model).toBe("gpt-6.1-sol")
+    expect(resolveModels(policy, "x", "codex/gpt-6-luna", catalog).lead?.model).toBe("gpt-6-luna")
+    // Generic words don't pick a catalog model; its qualified names do.
+    const plain = resolveModels(policy, "build the default flash screen", undefined, catalog)
+    expect([plain.leadSource, plain.mentioned]).toEqual(["default", []])
+    expect(resolveModels(policy, "run it on kiro", undefined, catalog).lead).toEqual(m("kiro/default"))
+    expect(resolveModels(policy, "use grok build", undefined, catalog).lead).toEqual(m("grok/grok-build"))
   })
 })

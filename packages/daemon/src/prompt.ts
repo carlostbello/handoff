@@ -181,7 +181,7 @@ If you still can't proceed, end your final message with a line \`BLOCKED: <exact
 }
 
 function modelSection(models: ResolvedModels): string {
-  if (!models.subagents.length) return ""
+  if (!models.subagents.length && !models.others?.length) return ""
   const refused = (models.notAllowed ?? []).map((m) => `"${m.mentionedAs[0]}" (${formatModelSpec(m.selection)})`)
   const target = (m: ResolvedModels["subagents"][number]) => {
     const opts = Object.entries(m.selection.options ?? {})
@@ -190,7 +190,11 @@ function modelSection(models: ResolvedModels): string {
   }
   return `## Models
 You may delegate subtasks to other models with the T3 delegate_task tool, using only these targets:
-${models.subagents.map(target).join("\n")}
+${models.subagents.map(target).join("\n")}${
+  models.others?.length
+    ? `${models.subagents.length ? "\n- Also allowed, with the same target shape: " : "- Any of these: "}${models.others.map(formatModelSpec).join(", ")}`
+    : ""
+}
 ${
   models.mentioned.length
     ? "- The task names models for particular steps. Run each of those steps with the model named for it, via delegate_task, and wait for the result before moving on.\n"

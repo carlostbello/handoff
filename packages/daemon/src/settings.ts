@@ -10,6 +10,7 @@ type Key =
   | "model"
   | "leadModels"
   | "subagentModels"
+  | "allModels"
   | "runtimeMode"
   | "interactionMode"
   | "branchPrefix"
@@ -63,6 +64,14 @@ export const SETTINGS: Record<Key, Setting> = {
   model: { ...model("default (T3's default for the project)"), description: "Default lead model: <provider>/<model>[:option=value,...], or 'default'. See `handoff-daemon models`." },
   leadModels: { ...modelList, description: "Other models a handoff may choose as lead, with --model or by naming one in the request." },
   subagentModels: { ...modelList, description: "Models the agent may delegate subtasks to (T3 delegate_task). Named in a request, they're used for the steps they're named for." },
+  allModels: {
+    description: "true: handoffs may use every model T3 offers on this host; the lists above only set preference. false: only the listed models.",
+    parse(v) {
+      if (v !== "true" && v !== "false") throw new Error("expected true or false")
+      return v === "true"
+    },
+    format: String,
+  },
   runtimeMode: { ...oneOf(RUNTIME_MODES), description: "T3 runtime mode. Anything below full-access makes the agent wait for approvals, which reach the client as questions." },
   interactionMode: { ...oneOf(INTERACTION_MODES), description: "T3 interaction mode: default, or plan (the agent plans instead of editing)." },
   branchPrefix: {

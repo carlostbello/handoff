@@ -42,3 +42,15 @@ describe("T3 auth rejections", () => {
     expect(isT3AuthRejection(new Error("fetch failed: ECONNREFUSED 127.0.0.1:4011"))).toBe(false)
   })
 })
+
+describe("T3 thread wait", () => {
+  it("never asks t3_thread_wait for more than T3 allows", async () => {
+    const { T3_WAIT_MAX_MS } = await import("./t3.js")
+    const asked: unknown[] = []
+    const { t3 } = fakeT3({ t3_thread_wait: (a) => (asked.push(a.timeoutMs), { threadId: "th", runId: "r1", status: "running", timedOut: true }) })
+    await t3.wait("th", 60_000)
+    await t3.wait("th", 10_000)
+    expect(T3_WAIT_MAX_MS).toBe(45_000)
+    expect(asked).toEqual([45_000, 10_000])
+  })
+})

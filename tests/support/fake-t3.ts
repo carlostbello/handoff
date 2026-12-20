@@ -96,7 +96,9 @@ export function createFakeT3(worktreesDir: string, hooks: FakeHooks = {}) {
       hooks.onLaunch?.()
       return threadId
     },
-    async wait(threadId: string) {
+    async wait(threadId: string, timeoutMs: number) {
+      // Like T3: waits over 45 s are refused.
+      if (timeoutMs > 45_000) throw new Error(`invalid_request: timeoutMs (${timeoutMs}) exceeds the 45000 ms maximum for t3_thread_wait`)
       const status = leadRunning.has(threadId) ? "cancelled" : "completed"
       return { threadId, runId: `r${threads.get(threadId)?.run ?? 1}`, status, timedOut: false }
     },

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { T3, isUnknownTool } from "./t3.js"
+import { T3, isT3AuthRejection, isUnknownTool } from "./t3.js"
 
 /** A T3 client whose MCP calls go to `tools` instead of a real server. */
 function fakeT3(tools: Record<string, (args: Record<string, unknown>) => unknown>) {
@@ -32,5 +32,13 @@ describe("T3 pending questions", () => {
   it("recognises MCP's unknown-tool error", () => {
     expect(isUnknownTool(new Error("MCP error -32602: Tool 't3_pending_request_list' not found"))).toBe(true)
     expect(isUnknownTool(new Error("timeout"))).toBe(false)
+  })
+})
+
+describe("T3 auth rejections", () => {
+  it("recognizes expired or revoked tokens, old and new style", () => {
+    expect(isT3AuthRejection(new Error('Streamable HTTP error: Error POSTing to endpoint: {"error":"invalid_mcp_credential","message":"A valid T3 Code MCP credential is required."}'))).toBe(true)
+    expect(isT3AuthRejection(new Error("Streamable HTTP error: Error POSTing to endpoint (HTTP 401): Unauthorized"))).toBe(true)
+    expect(isT3AuthRejection(new Error("fetch failed: ECONNREFUSED 127.0.0.1:4011"))).toBe(false)
   })
 })

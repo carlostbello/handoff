@@ -10,11 +10,16 @@ import { join } from "node:path"
 import { promisify } from "node:util"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
-import { readJson, type DaemonConfig } from "./config.js"
+import { loadConfig, readJson, type DaemonConfig } from "./config.js"
 
 const execFileAsync = promisify(execFile)
 
 export class T3AuthError extends Error {}
+
+/** T3 rejects an expired or revoked token with a 401 or, in newer versions, `invalid_mcp_credential`. */
+export function isT3AuthRejection(err: unknown): boolean {
+  return /\b401\b|unauthori[sz]ed|invalid_mcp_credential|invalid_token/i.test(String(err))
+}
 
 export async function t3Origin(config: DaemonConfig): Promise<string> {
   if (config.t3.origin) return config.t3.origin.replace(/\/+$/, "")
@@ -165,6 +170,19 @@ export class T3 {
 
   private async connect(): Promise<Client> {
     if (this.client) return this.client
+    try {
+      return await this.connectWithToken()
+    } catch (err) {
+      if (!(err instanceof T3AuthError)) throw err
+      // `handoff-daemon login` writes a new token to disk while the daemon runs: pick it up.
+      const fresh = await loadConfig().catch(() => null)
+      if (!fresh?.t3.accessToken || fresh.t3.accessToken === this.config.t3.accessToken) throw err
+      this.config.t3 = { ...this.config.t3, ...fresh.t3 }
+      return this.connectWithToken()
+    }
+  }
+
+  private async connectWithToken(): Promise<Client> {
     if (!this.config.t3.accessToken) throw new T3AuthError("not logged in to T3; run: handoff-daemon login")
     const origin = await t3Origin(this.config)
     const transport = new StreamableHTTPClientTransport(new URL(`${origin}/mcp`), {
@@ -174,7 +192,7 @@ export class T3 {
     try {
       await client.connect(transport)
     } catch (err) {
-      if (/401|unauthori[sz]ed/i.test(String(err))) throw new T3AuthError("T3 rejected the token; run: handoff-daemon login")
+      if (isT3AuthRejection(err)) throw new T3AuthError("T3 rejected the token (expired or revoked); run: handoff-daemon login")
       throw err
     }
     this.client = client

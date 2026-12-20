@@ -38,7 +38,7 @@ import {
 } from "@handoff/shared"
 import { git, gitOk, revParse, commitList, slugify, GitError } from "@handoff/shared/git"
 import { STATE_DIR, STATE_PATH, loadConfig, loadDevices, readJson, writeJsonAtomic, type DaemonConfig } from "./config.js"
-import { ACTIVE_STATUSES, T3, T3AuthError } from "./t3.js"
+import { ACTIVE_STATUSES, T3, T3AuthError, T3_WAIT_MAX_MS } from "./t3.js"
 
 /** The subset of the T3 client the runner uses (lets tests substitute a fake). */
 export type T3Like = Pick<
@@ -929,7 +929,8 @@ export class Runner {
     for (;;) {
       if (this.stopping) throw new Error("daemon stopping")
       if (this.cancels.has(job.id)) return
-      const res = await this.t3.wait(threadId, 60_000)
+      // One wait per pass, within T3's limit; the job's own deadline is checked below.
+      const res = await this.t3.wait(threadId, T3_WAIT_MAX_MS)
       await this.scanInputRequests(job)
       // A follow-up was sent to a thread whose previous run already finished: wait for the new run.
       const followUpPending = job.baselineRunId !== undefined && res.runId === job.baselineRunId

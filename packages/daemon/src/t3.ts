@@ -126,6 +126,9 @@ export interface T3Project {
 }
 
 /** Thread and run statuses that mean work is still in progress. */
+/** The longest timeoutMs t3_thread_wait accepts; above it T3 answers invalid_request. */
+export const T3_WAIT_MAX_MS = 45_000
+
 export const ACTIVE_STATUSES = ["preparing", "queued", "starting", "running", "waiting"]
 
 export interface T3Thread {
@@ -288,8 +291,12 @@ export class T3 {
     return all.filter((t) => t.threadId !== threadId && descendants.has(t.threadId) && ACTIVE_STATUSES.includes(t.status))
   }
 
+  /**
+   * Block until the thread's run settles or `timeoutMs` passes. T3 rejects waits longer than
+   * T3_WAIT_MAX_MS, so longer requests are shortened; callers poll again on `timedOut`.
+   */
   async wait(threadId: string, timeoutMs: number): Promise<T3WaitResult> {
-    return this.call("t3_thread_wait", { threadId, timeoutMs })
+    return this.call("t3_thread_wait", { threadId, timeoutMs: Math.max(1, Math.min(Math.floor(timeoutMs), T3_WAIT_MAX_MS)) })
   }
 
   async thread(threadId: string): Promise<T3Thread> {

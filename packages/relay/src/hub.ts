@@ -315,7 +315,6 @@ export class Hub extends DurableObject<Env> {
     return this.public(this.row(id)!)
   }
 
-  /** Returns the R2 multipart upload id for a blob, recording a new one if needed. */
   /**
    * A job the host starts on its own, for a device it's paired with: an update
    * from a conversation the device handed off earlier (e.g. the user replied to
@@ -340,25 +339,29 @@ export class Hub extends DurableObject<Env> {
     return this.public(this.row(id)!)
   }
 
-  uploadIdFor(principal: Principal, id: string, kind: BlobKind): { uploadId: string | null; allowed: boolean } {
+  uploadIdFor(principal: Principal, id: string, kind: BlobKind): { uploadId: string | null; allowed: boolean; completed?: number } {
     const job = this.authorizedJob(principal, id)
-    if (kind === "request") {
-      if (principal.role !== "device" || job.status !== "uploading") return { uploadId: null, allowed: false }
-      return { uploadId: job.requestUpload, allowed: true }
-    }
-    if (principal.role !== "host" || !["claimed", "running", "needs_input"].includes(job.status)) {
-      return { uploadId: null, allowed: false }
-    }
-    return { uploadId: job.resultUpload, allowed: true }
+    const uploader = kind === "request" ? "device" : "host"
+    if (principal.role !== uploader) return { uploadId: null, allowed: false }
+    // Set once this blob's upload has completed.
+    const size = kind === "request" ? job.requestSize : job.resultSize
+    if (size !== undefined) return { uploadId: null, allowed: false, completed: size }
+    const open: readonly JobStatus[] = kind === "request" ? ["uploading"] : ["claimed", "running", "needs_input"]
+    if (!open.includes(job.status)) return { uploadId: null, allowed: false }
+    return { uploadId: kind === "request" ? job.requestUpload : job.resultUpload, allowed: true }
   }
 
-  recordUploadId(id: string, kind: BlobKind, uploadId: string): void {
+  recordUploadId(id: string, kind: BlobKind, uploadId: string | null): void {
     this.sql.exec(`UPDATE jobs SET ${kind}_upload = ?, updated_at = ? WHERE id = ?`, uploadId, Date.now(), id)
   }
 
   completeUpload(principal: Principal, id: string, kind: BlobKind, size: number): JobRecord {
     const job = this.authorizedJob(principal, id)
     const now = Date.now()
+    // Two calls can overlap; only the first may move the job on.
+    const { allowed, completed } = this.uploadIdFor(principal, id, kind)
+    if (completed !== undefined) return this.public(job)
+    if (!allowed) throw new HttpError(409, `job is ${job.status}`)
     if (kind === "request") {
       this.sql.exec("UPDATE jobs SET status = 'queued', request_size = ?, updated_at = ? WHERE id = ?", size, now, id)
       this.broadcast({ type: "job", jobId: id })

@@ -30,4 +30,48 @@ describe("relay client", () => {
     await client.sync(7)
     expect(paths.filter((p) => p === "/v1/sync")).toHaveLength(1)
   })
+
+  it("continues a download that breaks off, now or on a later attempt", async () => {
+    const data = new Uint8Array(5000).map((_, i) => i % 251)
+    const ranges: Array<string | undefined> = []
+    let breakAt: number | null = 2000
+    const fake = (async (_url: string, init: RequestInit) => {
+      const range = (init.headers as Record<string, string>).range
+      ranges.push(range)
+      const from = Number(range?.match(/bytes=(\d+)-/)?.[1] ?? 0)
+      const rest = data.slice(from, breakAt ?? undefined)
+      breakAt = null
+      return new Response(rest, { status: from ? 206 : 200, headers: { "content-length": String(data.length - from) } })
+    }) as unknown as typeof fetch
+    let kept = new Uint8Array()
+    const store = {
+      size: async () => kept.length,
+      append: async (b: Uint8Array) => void (kept = new Uint8Array([...kept, ...b])),
+      read: async () => kept,
+      clear: async () => void (kept = new Uint8Array()),
+    }
+    const client = (retries: number) => new DeviceClient({ url: "http://relay.invalid", token: "t", fetch: fake, retries })
+    expect(await client(1).downloadResult("j", { store })).toEqual(data)
+    expect(ranges).toEqual([undefined, "bytes=2000-"])
+
+    // The process ended after 3000 bytes: the next one asks only for the rest.
+    kept = data.slice(0, 3000)
+    expect(await client(0).downloadResult("j", { store })).toEqual(data)
+    expect(ranges.at(-1)).toBe("bytes=3000-")
+  })
+
+  it("starts over when an older relay ignores the range", async () => {
+    const data = new Uint8Array([1, 2, 3, 4])
+    const fake = (async () => new Response(data, { headers: { "content-length": "4" } })) as unknown as typeof fetch
+    let kept = new Uint8Array([9, 9])
+    const store = { size: async () => kept.length, append: async (b: Uint8Array) => void (kept = new Uint8Array([...kept, ...b])), read: async () => kept, clear: async () => void (kept = new Uint8Array()) }
+    expect(await new DeviceClient({ url: "http://r.invalid", fetch: fake }).downloadResult("j", { store })).toEqual(data)
+  })
+
+  it("gives up on a download that stops sending bytes", async () => {
+    const fake = (async (_u: string, init: RequestInit) =>
+      new Response(new ReadableStream({ start: (c) => init.signal!.addEventListener("abort", () => c.error(init.signal!.reason)) }))) as unknown as typeof fetch
+    const err = await new DeviceClient({ url: "http://r.invalid", fetch: fake, retries: 0, idleTimeoutMs: 30 }).downloadResult("j").catch((e: unknown) => e)
+    expect((err as RelayError).retryable).toBe(true)
+  })
 })

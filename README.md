@@ -14,7 +14,7 @@ Typical uses:
 
 How it behaves:
 
-- **Durable.** Jobs and results wait in a relay, so either machine can be offline or shut down in the meantime.
+- **Durable.** Jobs and results wait in a relay, so either machine can be offline or shut down in the meantime. You see **sent** once your work is on the relay, and **received** once T3 on the host is working on it.
 - **Outbound only.** Neither machine accepts inbound connections.
 - **End-to-end encrypted.** The relay is untrusted.
 - **Cheap.** The relay runs on Cloudflare's free tier.
@@ -42,13 +42,13 @@ How it behaves:
 3. **Host:** the daemon claims the job and decrypts it. It fetches the bundle into the repository's project folder, `~/handoff/<project name>`. The folder is created on the first handoff, registered as a T3 project, and reused after that. Then it starts a T3 thread:
    - The thread runs in a new worktree on branch `handoff/<task>-<id>`.
    - It uses the model you chose (see [Choosing models](#choosing-models)).
-   - Its first message is kept short: the brief, the workspace rules, and pointers to `brief.md` and `transcript.md`, which the agent reads when it needs them.
-4. **When the thread finishes:**
+   - Its first message is mostly the task: your brief, a few rules, and pointers to files the agent opens when it needs them (the transcript, and how to ask your machine for more).
+4. **When the thread finishes,** including its subagents and background work:
    - Anything left uncommitted is committed.
-   - The daemon bundles the agent's commits and final message, encrypts them to the client's key, and uploads them.
+   - The daemon bundles the agent's commits and final message, encrypts them to the client's key, and uploads them. Bundles only build on commits the client has confirmed receiving.
 5. **Client:** the plugin's background poller runs inside opencode's background service, so no TUI needs to be open. It downloads and applies the result:
    - **If your checkout hasn't moved since the handoff,** your branch is fast-forwarded onto the agent's commits. Your pre-handoff uncommitted work becomes the first commit, `WIP: uncommitted changes at handoff`.
-   - **If you committed, switched branches, or edited files meanwhile,** or set `apply` to `branch`, the commits stay on `handoff/<task>-<id>` and your checkout is left alone.
+   - **If you committed, switched branches, or edited files meanwhile,** or set `apply` to `branch`, or the agent rewrote history, the commits stay on `handoff/<task>-<id>` and your checkout is left alone. If a branch of that name already went another way, the result gets its own name; the message says which.
 
    It then posts the result (commits, diffstat, the agent's summary) into the original session, and the local agent takes a turn on it.
 
@@ -58,10 +58,8 @@ If the agent asks a question, it shows up in your session. Answer with `/handoff
 
 Each opencode session gets one T3 thread, and you can keep talking to it from either side:
 
-- **From opencode:** run `/handoff <message>` again in the same session. The host brings the thread's branch up to your latest snapshot and sends your message into the same thread. Naming a model, or using `--model`, switches the thread to that model where T3 allows it.
+- **From opencode:** run `/handoff <message>` again in the same session. The host brings the thread's branch up to your latest snapshot and sends your message into the same thread. If you didn't take the previous result, the thread continues from your code on a new branch, and is told where its earlier commits are. Naming a model, or using `--model`, switches the thread to that model where T3 allows it.
 - **From T3:** reply to the agent in T3 Code or T3 Connect. When that round finishes, the host sends its commits and reply back to the opencode session, where they're applied the same way.
-
-If you didn't take the previous result (for example, it stayed on its own branch), the next handoff starts a fresh thread.
 
 ### Agents drive it too
 
@@ -96,11 +94,15 @@ In Kilo, which has no tools for plugins, you get the same requests, approvals an
 | Situation | What happens |
 |---|---|
 | Client sleeps or shuts down during a job | The result waits in the relay (30-day retention). It's applied the next time opencode runs. |
-| Shutdown mid-upload | The job is resubmitted from the saved snapshot ref. |
+| Relay unreachable, or shutdown mid-upload | The packed handoff is kept (encrypted) and sent as the same job when the relay can be reached. If it wasn't packed yet, it starts over from the saved snapshot, within a day. |
+| A download breaks off | It continues from the bytes already received. |
+| A result can't be applied | It's kept and tried again with growing pauses, without holding up other results. You get a notice after a few tries, and `/handoff status` shows why. |
+| A result builds on commits your repository no longer has | The client tells the host which commits it has, and the host sends the work again. |
 | Host offline when you hand off | The job waits in the queue and is claimed when the daemon comes back. |
 | Daemon or host restarts mid-job | Every step is checkpointed. T3 threads are matched by job id, so a restart never creates duplicate threads. |
 | Host lost its repository mirror | The incremental bundle fails, and the plugin resends a full bundle automatically. |
-| T3 login expired (about 30 days) | The job pauses and retries every 5 minutes. Run `handoff-daemon login`. |
+| T3 or the relay is unreachable while a job runs | The job keeps its place and the step is tried again. After 12 hours of trouble, whatever is committed is returned. |
+| T3 login expired (about 30 days) | You're warned from 3 days before. After it expires, jobs pause and retry every 5 minutes. Run `handoff-daemon login`. |
 | Host can't reach the relay for 20 minutes | The installed daemon restarts itself, and jobs resume from their checkpoints. |
 | The host agent asks for material the client never sends | After 15 minutes the agent is told to finish without it, or end with a `BLOCKED:` line saying what's missing. You get a notice, instead of a job that waits out its timeout. |
 | Something fails on the client | The plugin reports it, encrypted, to the host. The host writes it to `~/.local/state/handoff/client-diagnostics.log`, so client problems can be diagnosed on the host. |
@@ -153,15 +155,14 @@ handoff-daemon install
 - `login` opens T3's approval page. Choose **Full access**. If it asks for a code, run `t3 auth pairing create`.
 - `install` adds a macOS LaunchAgent that starts at login and restarts on crash. Logs go to `~/Library/Logs/handoff-daemon.log`.
 
-Then pick your models (see [Choosing models](#choosing-models)):
+Then pick your default model (see [Choosing models](#choosing-models)):
 
 ```sh
 handoff-daemon models
-handoff-daemon config set model claudeAgent/claude-opus-5-5
-handoff-daemon config add subagentModels claudeAgent/claude-fable-5-1 codex/gpt-6.1-sol
+handoff-daemon config set model opus
 ```
 
-`handoff-daemon models` lists the providers, models and options your T3 offers.
+`handoff-daemon models` lists what your T3 offers and the names each model answers to. A name without a version follows new releases by itself, so there's nothing to update when one comes out.
 
 ### 3. Client plugin
 
@@ -228,7 +229,7 @@ The host refuses jobs from any client you haven't confirmed. Pair as many client
 
 In the opencode TUI you can also see progress without asking:
 
-- **Footer:** while the open session has a handoff in progress, the prompt footer shows a short line, such as `⇄ handoff mawvxy running 12m`. It also shows `T3 working` when the T3 thread is busy again after a result arrived, for example because you replied in T3 or a subagent is still finishing.
+- **Footer:** while the open session has a handoff in progress, the prompt footer shows a short line, such as `⇄ handoff mawvxy received 12m`. It also shows `T3 working` when the T3 thread is busy again after a result arrived, for example because you replied in T3 or a subagent is still finishing.
 - **Sidebar:** a Handoff section lists the session's recent handoffs, with the host's latest progress note for running ones.
 - **`/handoffs` or "Handoff: status" in the command palette:** every recent handoff across sessions, newest and running ones first. Picking one opens its session.
 
@@ -238,20 +239,22 @@ On the host: `handoff-daemon status | config | models | devices | revoke <device
 
 ## Choosing models
 
-Every model T3 Code offers on the host can be used in a handoff, as the lead or as a subagent, with nothing to configure. When T3 gains a model, handoffs can use it straight away.
+Every model T3 Code offers on the host can be used in a handoff, as the lead or as a subagent. There's no list to keep up to date: names are matched against what T3 offers at that moment.
 
-These host settings are optional:
+**Names.** Write a model the way you'd say it. `opus` is the newest Opus T3 has, and `opus 5.5` is that version. When a new version comes out and T3 offers it, `opus` means the new one. Older versions T3 no longer lists still work by version. If several providers offer the same model, the vendor's own wins; add the provider to pick another, such as `antigravity opus`. Models with everyday names need a qualified one: `grok/grok-build` is `grok build`, and `kiro/default` is `kiro`. Run `handoff-daemon models` to see every name.
 
-| Setting | Meaning |
+**The default** is one host setting:
+
+| `config set model …` | Handoffs that don't name a model use |
 |---|---|
-| `model` | Default lead model. If unset, handoffs use T3's default for the project. |
-| `leadModels`, `subagentModels` | Models to prefer. They win short names they share with other models, and `subagentModels` are listed first to the agent. |
-| `allModels` | `true` (default) allows every model T3 offers. `false` limits handoffs to `model`, `leadModels` and `subagentModels`. |
-| `aliases` | Optional nicknames, e.g. `config set alias.big claudeAgent/claude-opus-5-5`. |
+| `opus` | the newest Opus, always |
+| `opus:effort=high` | the same, with an option |
+| `claudeAgent/claude-opus-5-5` | exactly this version, until you change it |
+| `default` | T3's own default for the project |
 
-**Model specs.** Models are written as `<provider>/<model>[:option=value,...]`, for example `claudeAgent/claude-opus-5-5` or `codex/gpt-6-astra:reasoningEffort=high`. Options such as effort set in the config apply wherever that model is used.
+**Nicknames** are optional: `config set alias.big opus`.
 
-**Short names.** You don't have to type full specs in requests. Short names are derived from each model's id, so `claude-opus-5-5` answers to `opus` and `opus 5.5`, and `gpt-6.1-sol` answers to `6.1 sol` and `sol`. If two models share a name, the first one listed wins: `model`, then `leadModels`, then `subagentModels`, then the rest in T3's order. The others are reachable by a more specific name, such as `6.2 sol`, or by provider, such as `antigravity opus`. Models with generic names answer only to qualified names: `grok/grok-build` is `grok build`, and `kiro/default` is `kiro`. `handoff-daemon models` shows which names each allowed model answers to.
+**If T3 doesn't have it,** you're told. A `--model` T3 doesn't offer fails the handoff right away. A version it doesn't offer in your request is reported to you and to the agent. handoff never quietly uses another model.
 
 **Naming models in a request.** Name models in plain words:
 
@@ -259,11 +262,10 @@ These host settings are optional:
 /handoff continue this task with opus, spin up fable and astra subagents to review the final plan, then execute with 6.1 sol
 ```
 
-- **The lead model** is the first allowed lead model you name outside a subagent phrase ("spin up…", "…subagents", "delegate…", "reviewers"). Here that's opus.
+- **The lead model** is the first model you name outside a subagent phrase ("spin up…", "…subagents", "delegate…", "reviewers"). Here that's opus.
 - **The other models you name** are given to the agent with their exact IDs, along with the step you named each one for. The agent runs each of those steps with `delegate_task`: here, fable and astra review the plan, and 6.1 sol does the build.
-- **With `allModels` off,** models the host doesn't list aren't used. The model notice says so, and the agent says which listed model it used instead.
-- **What the host picked** comes back as a toast as soon as the job starts, for example `Lead model: claudeAgent/claude-opus-5-5 (named in your request). Models named for steps: fable → …`.
-- **`--model <name|spec>` overrides the lead.** It can name any model T3 offers. With `allModels` off, it must be the default or one of the `leadModels`.
+- **What the host picked** comes back as a toast as soon as T3 starts, for example `Received. T3 is working on it … Lead model: claudeAgent/claude-opus-5-6 (named in your request). Models named for steps: fable → …`.
+- **`--model <name|spec>` overrides the lead.** It can name any model T3 offers.
 
 ## Configuration
 
@@ -274,18 +276,17 @@ Changes apply to the next handoff without a restart.
 ```sh
 handoff-daemon config                         # show everything
 handoff-daemon config set <key> <value>
-handoff-daemon config add|remove <list> <spec...>
 handoff-daemon config unset <key>             # back to the default
 ```
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `model`, `leadModels`, `subagentModels`, `alias.<name>` | none | See [Choosing models](#choosing-models). |
+| `model`, `alias.<name>` | none | See [Choosing models](#choosing-models). |
 | `runtimeMode` | `full-access` | T3 runtime mode. Lower modes make the agent wait for approvals, which reach the client as questions. |
 | `interactionMode` | `default` | `plan` makes the agent plan instead of editing. |
 | `branchPrefix` | `handoff/` | Prefix for each handoff's branch. |
 | `instructions` | none | Extra instructions appended to every prompt. `@path` reads them from a file. |
-| `promptTranscriptChars` | `4000` | Without a brief from the client, how much of the latest exchange the prompt shows. The full transcript is always a file the agent can read. |
+| `promptTranscriptChars` | `1500` | Without a brief from the client, how much of the latest exchange the prompt shows. The full transcript is always a file the agent can read. |
 | `concurrency` | `2` | Handoffs that run at the same time. |
 | `jobTimeoutMinutes` | `240` | After this long, the thread is interrupted and whatever it has done is returned. |
 | `reposDir` | `~/handoff` | Parent folder for project folders, one per client repository. |
@@ -297,7 +298,7 @@ The relay URL, token, keys and T3 login live in `~/.config/handoff/daemon.json`.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `model` | host default | Lead model for this client's handoffs, as a short name or spec. It must be allowed on the host. |
+| `model` | host default | Lead model for this client's handoffs, as a name or spec. |
 | `apply` | `auto` | `auto` fast-forwards your branch when it hasn't moved. `branch` always leaves results on their own branch. |
 | `resume` | `true` | Let the local agent take a turn when a result arrives. |
 | `transcriptChars` | `120000` | Maximum session transcript sent with a handoff. |
@@ -376,7 +377,8 @@ The end-to-end test runs the real plugin engine, relay and daemon runner, with a
 - refusing forged and unconfirmed jobs
 - choosing models from the request
 - settings
-- the host agent asking for a branch mid-run, and a blocked result followed up by the client
+- the host agent asking for a branch mid-run, approving files from outside the repository, and a blocked result followed up by the client
+- unconfirmed, missing and diverged commits, one bad result among good ones, and the relay or T3 dropping out
 
 ### Known limits
 

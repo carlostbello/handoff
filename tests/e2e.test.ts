@@ -17,6 +17,12 @@ process.env.HANDOFF_STATE_DIR = join(root, "state")
 
 const sh = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim()
 
+/** Like an agent that needs something: open the guide the prompt points to, and find where requests go. */
+function requestsDir(message: string): string {
+  const guide = readFileSync(message.match(/`([^`]*\/inputs-guide\.md)`/)![1]!, "utf8")
+  return guide.match(/`([^`]*\/requests)\/<short-name>\.json`/)![1]!
+}
+
 type Posted = { sessionID: string; text: string; resume: boolean }
 
 describe.skipIf(!url)("handoff end to end", () => {
@@ -74,14 +80,13 @@ describe.skipIf(!url)("handoff end to end", () => {
         reposDir,
         jobsDir: join(root, "host-jobs"),
         t3: { runtimeFile: "/dev/null" },
-        model: { instanceId: "claudeAgent", model: "claude-opus-5-5" },
-        leadModels: [{ instanceId: "codex", model: "gpt-6-sol" }],
-        subagentModels: [{ instanceId: "codex", model: "gpt-6.1-sol" }, { instanceId: "claudeAgent", model: "claude-fable-5-1" }],
+        model: "opus",
         jobTimeoutMinutes: 5,
       },
       fakeT3 as never,
     )
-    runner.settleMs = 50
+    runner.pollMs = 20
+    runner.retryMs = 10
     fakeHooks = fakeT3.hooks
 
     engine = new Engine({
@@ -141,7 +146,7 @@ describe.skipIf(!url)("handoff end to end", () => {
     const indexBefore = sh(work, "diff", "--cached", "--name-only")
 
     await engine.handle("ses_ff", "/handoff finish the app change")
-    expect(posted.at(-1)?.text).toMatch(/Handed off as job/)
+    expect(posted.at(-1)?.text).toMatch(/Sent as handoff/)
     // user's index and files untouched by snapshotting
     expect(sh(work, "diff", "--cached", "--name-only")).toBe(indexBefore)
     expect(sh(work, "status", "--porcelain")).toContain("new-file.txt")
@@ -150,8 +155,7 @@ describe.skipIf(!url)("handoff end to end", () => {
     expect(launches).toHaveLength(1)
     expect(launches[0]!.message).toContain("finish the app change")
     expect(launches[0]!.message).toContain("Please extend app.txt") // transcript included
-    expect(launches[0]!.message).toContain("gpt-6.1-sol")
-    expect(launches[0]!.args.modelSelection).toEqual({ instanceId: "claudeAgent", model: "claude-opus-5-5" })
+    expect(launches[0]!.args.modelSelection).toEqual({ instanceId: "claudeAgent", model: "claude-opus-5-6" })
     expect(launches[0]!.args.runtimeMode).toBe("full-access")
     expect(launches[0]!.branch).toMatch(/^handoff\/finish-the-app-change-/)
 
@@ -274,8 +278,7 @@ describe.skipIf(!url)("handoff end to end", () => {
     await runner.runOnce()
     let launch = launches.at(-1)!
     expect(launch.args.modelSelection).toEqual({ instanceId: "codex", model: "gpt-6-sol" })
-    expect(launch.message).toContain('providerInstanceId "claudeAgent", model "claude-fable-5-1"')
-    expect(launch.message).toContain('the user called it "fable"')
+    expect(launch.message).toContain("fable is `claudeAgent/claude-fable-5-2`")
     await engine.pollOnce()
     expect(posted.some((p) => /Lead model: codex\/gpt-6-sol \(named in your request\)/.test(p.text))).toBe(true)
     expect(posted.at(-1)!.text).toMatch(/`apply` is set to `branch`/)
@@ -292,14 +295,14 @@ describe.skipIf(!url)("handoff end to end", () => {
     expect(posted.at(-1)?.text).toMatch(/`apply` is now \*\*auto\*\*/)
   }, 60_000)
 
-  it("refuses models the host doesn't allow, and applies host settings without a restart", async () => {
+  it("refuses models T3 doesn't have, and applies host settings without a restart", async () => {
     const launchesBefore = launches.length
     writeFileSync(join(work, "deny.txt"), "x\n")
     await engine.handle("ses_deny", "/handoff --model codex/gpt-9 nope")
     await runner.runOnce()
     await engine.pollOnce()
     expect(launches.length).toBe(launchesBefore)
-    expect(posted.at(-1)!.text).toMatch(/failed on the host: model "codex\/gpt-9" isn't allowed as the lead model/)
+    expect(posted.at(-1)!.text).toMatch(/failed on the host: T3 doesn't offer a model called "codex\/gpt-9"/)
 
     const { saveConfig } = await import("../packages/daemon/src/config.js")
     const current = (runner as unknown as { config: import("../packages/daemon/src/config.js").DaemonConfig }).config
@@ -308,10 +311,10 @@ describe.skipIf(!url)("handoff end to end", () => {
     await engine.handle("ses_settings", "/handoff host decides")
     await runner.runOnce()
     const launch = launches.at(-1)!
-    expect(launch.args.modelSelection).toEqual({ instanceId: "claudeAgent", model: "claude-opus-5-5" })
+    expect(launch.args.modelSelection).toEqual({ instanceId: "claudeAgent", model: "claude-opus-5-6" })
     expect(launch.args.runtimeMode).toBe("auto")
     expect(launch.branch).toMatch(/^ai\/host-decides-/)
-    expect(launch.message).toContain("## Additional instructions\nAlways write tests.")
+    expect(launch.message).toContain("Always write tests.")
     await engine.pollOnce()
   }, 60_000)
 
@@ -371,7 +374,7 @@ describe.skipIf(!url)("handoff end to end", () => {
       expect(launch.title).toMatch(/^Handoff: Add a greeting \[/)
       expect(launch.branch).toMatch(/^handoff\/add-greeting-/)
       expect(launch.message).toContain("## Goal\nAdd a greeting.")
-      expect(launch.message).toContain('The user\'s request, in their words: "add hello please"')
+      expect(launch.message).toContain('The user\'s words: "add hello please"')
       expect([...fake.projects.values()]).toContain(join(root, "host-repos", "shiny-demo"))
       await engine.pollOnce()
       expect(posted.at(-1)!.text).toMatch(/Handoff `[a-z0-9]{6}` finished/)
@@ -396,7 +399,7 @@ describe.skipIf(!url)("handoff end to end", () => {
     expect(launches.length).toBe(launchesBefore) // no new thread
     // Naming a lead model in a follow-up switches the thread to it.
     expect(fake.configures.at(-1)?.modelSelection).toEqual({ instanceId: "codex", model: "gpt-6-sol" })
-    expect(fake.sends.at(-1)!.message).toContain("Follow-up from the user's opencode session")
+    expect(fake.sends.at(-1)!.message).toContain("From the user's session (handoff ")
     expect(fake.sends.at(-1)!.message).toContain("now polish it")
     await engine.pollOnce()
     expect(posted.some((p) => /Lead model: codex\/gpt-6-sol \(switched from/.test(p.text))).toBe(true)
@@ -510,7 +513,7 @@ describe.skipIf(!url)("handoff end to end", () => {
     let inputsDir = ""
     fakeHooks.onLaunchMessage = (message) => {
       // Like an agent following its prompt: write a request file, then end the turn waiting.
-      const requests = message.match(/`([^`]*\/requests)\/<short-name>\.json`/)![1]!
+      const requests = requestsDir(message)
       inputsDir = join(requests, "..", "inputs")
       writeFileSync(join(requests, "need.json"), JSON.stringify({ inputs: [{ name: "recorder", ref: "feature/recorder", paths: ["recorder"], reason: "existing app" }] }))
     }
@@ -568,7 +571,7 @@ describe.skipIf(!url)("handoff end to end", () => {
 
   it("carries on without material the client never sends, instead of waiting out the job", async () => {
     fakeHooks.onLaunchMessage = (message) => {
-      const requests = message.match(/`([^`]*\/requests)\/<short-name>\.json`/)![1]!
+      const requests = requestsDir(message)
       writeFileSync(join(requests, "need.json"), JSON.stringify({ inputs: [{ name: "recorder", ref: "feature/recorder", paths: ["recorder"], reason: "existing app" }] }))
     }
     const r = runner as unknown as { inputWaitMs: number }
@@ -597,5 +600,305 @@ describe.skipIf(!url)("handoff end to end", () => {
     const state = JSON.parse(readFileSync(join(root, "state", "device-state.json"), "utf8"))
     expect(Object.values(state.jobs).filter((j: any) => j.sessionID === "ses_twice")).toHaveLength(1)
     await runTogether()
+  }, 60_000)
+
+  // ---------- what used to go wrong ----------
+
+  const clientState = () => JSON.parse(readFileSync(join(root, "state", "device-state.json"), "utf8"))
+  const jobOf = (session: string) => (Object.values(clientState().jobs) as any[]).filter((j) => j.sessionID === session).sort((a, b) => b.createdAt - a.createdAt)[0]
+  const conversationOf = (session: string) =>
+    Object.values((runner as unknown as { state: { conversations: Record<string, any> } }).state.conversations).find((c) => c.sessionId === session)!
+  /** Let steps that failed be tried again right away. */
+  const retryNow = () => {
+    const state = clientState()
+    for (const r of Object.values(state.retries ?? {}) as any[]) r.nextAt = 0
+    writeFileSync(join(root, "state", "device-state.json"), JSON.stringify(state))
+  }
+  const newRepo = (name: string) => {
+    const dir = join(root, name)
+    execFileSync("mkdir", ["-p", dir])
+    sh(dir, "init", "-q", "--initial-branch=main")
+    sh(dir, "config", "user.name", "Dev")
+    sh(dir, "config", "user.email", "dev@example.com")
+    writeFileSync(join(dir, "app.txt"), "v1\n")
+    sh(dir, "add", ".")
+    sh(dir, "commit", "-q", "-m", "initial")
+    return dir
+  }
+
+  it("shows sent, then received, and survives T3 dropping out mid-run", async () => {
+    const dir = newRepo("states")
+    sessionDir = () => dir
+    fakeHooks.failWaits = 4
+    try {
+      await engine.handle("ses_states", "/handoff do it")
+      expect(await engine.status()).toMatch(/\*\*sent\*\* \(relay: queued\)/)
+      const run = runner.runOnce()
+      while (!launches.at(-1)!.message.includes("do it")) await new Promise((r) => setTimeout(r, 10))
+      await run
+      await engine.pollOnce()
+      expect(posted.some((p) => p.sessionID === "ses_states" && /Received\. T3 is working on it in a new thread, on branch/.test(p.text))).toBe(true)
+      expect(jobOf("ses_states")).toMatchObject({ phase: "applied", received: true, outcome: "succeeded" })
+    } finally {
+      sessionDir = () => join(work, ".")
+    }
+  }, 60_000)
+
+  it("builds an update on what this machine confirmed, not on what was sent", async () => {
+    const dir = newRepo("unconfirmed")
+    sessionDir = () => dir
+    try {
+      await engine.handle("ses_unconfirmed", "/handoff start")
+      await runner.runOnce()
+      // This machine is offline: the first result waits while the thread goes on.
+      const c = conversationOf("ses_unconfirmed")
+      fake.simulateReply(c.threadId, { commit: "later", text: "Went on." })
+      await runner.pollConversations()
+      expect(c.pending).toHaveLength(2)
+      // The first result is lost here altogether; the second must not need it.
+      const device = new shared.DeviceClient({ url: url!, token: JSON.parse(readFileSync(join(root, "config", "device.json"), "utf8")).token })
+      const state = clientState()
+      const first = jobOf("ses_unconfirmed")
+      state.retries = { ...state.retries, [first.id]: { count: 1, nextAt: Date.now() + 3600_000, message: "test" } }
+      writeFileSync(join(root, "state", "device-state.json"), JSON.stringify(state))
+      await engine.pollOnce()
+      expect(posted.at(-1)!.text).toContain("Went on.")
+      expect(posted.at(-1)!.text).toMatch(/fast-forwarded/)
+      expect(existsSync(join(dir, "t3.txt"))).toBe(true)
+      // The first one still arrives when it can, and changes nothing.
+      retryNow()
+      await engine.pollOnce()
+      expect((await device.getJob(first.id)).status).toBe("delivered")
+      expect(sh(dir, "log", "-1", "--format=%s")).toBe("Agent: later")
+    } finally {
+      sessionDir = () => join(work, ".")
+    }
+  }, 60_000)
+
+  it("has the host send a result again when this repository lacks the commits it builds on", async () => {
+    const dir = newRepo("lost")
+    sessionDir = () => dir
+    try {
+      await engine.handle("ses_lost", "/handoff --branch start")
+      await runner.runOnce()
+      await engine.pollOnce()
+      const branch = jobOf("ses_lost").resultBranch
+      // Confirmed, then thrown away here.
+      sh(dir, "branch", "-D", branch)
+      sh(dir, "reflog", "expire", "--expire=now", "--all")
+      sh(dir, "gc", "-q", "--prune=now")
+      const c = conversationOf("ses_lost")
+      fake.simulateReply(c.threadId, { commit: "next", text: "More done." })
+      await runner.pollConversations()
+      await engine.pollOnce()
+      const stuck = jobOf("ses_lost")
+      expect(stuck.lastStatus).toMatch(/asked the host to send it again/)
+      await (runner as unknown as { syncRelay(): Promise<number> }).syncRelay()
+      await runner.pollConversations()
+      await engine.pollOnce()
+      expect(posted.at(-1)!.text).toContain("More done.")
+      expect(sh(dir, "log", "--format=%s", jobOf("ses_lost").resultBranch)).toMatch(/^Agent: next\n/)
+      expect(clientState().jobs[stuck.id]).toMatchObject({ phase: "applied" })
+      await engine.pollOnce()
+      expect(clientState().retries?.[stuck.id]).toBeUndefined()
+    } finally {
+      sessionDir = () => join(work, ".")
+    }
+  }, 60_000)
+
+  it("doesn't let one result that can't be applied hold up the others", async () => {
+    const broken = newRepo("broken")
+    const fine = newRepo("fine")
+    try {
+      sessionDir = () => broken
+      await engine.handle("ses_broken", "/handoff one")
+      sessionDir = () => fine
+      await engine.handle("ses_fine", "/handoff two")
+      await runner.runOnce()
+      execFileSync("mv", [broken, `${broken}-away`]) // e.g. a disk that isn't mounted
+      await engine.pollOnce()
+      expect(jobOf("ses_fine").phase).toBe("applied")
+      expect(jobOf("ses_broken").phase).not.toBe("applied")
+      expect(await engine.status()).toMatch(/trying again/)
+      execFileSync("mv", [`${broken}-away`, broken])
+      retryNow()
+      await engine.pollOnce()
+      expect(jobOf("ses_broken").phase).toBe("applied")
+    } finally {
+      sessionDir = () => join(work, ".")
+    }
+  }, 60_000)
+
+  it("keeps a handoff made while the relay can't be reached, and sends it once, later", async () => {
+    const dir = newRepo("offline")
+    sessionDir = () => dir
+    const path = join(root, "config", "device.json")
+    const device = readFileSync(path, "utf8")
+    try {
+      writeFileSync(path, JSON.stringify({ ...JSON.parse(device), relayUrl: "http://127.0.0.1:9" }))
+      await engine.handle("ses_offline", "/handoff when you can")
+      expect(posted.at(-1)!.text).toMatch(/saved here and will be sent as soon as the relay can be reached/)
+      writeFileSync(path, device)
+      await engine.pollOnce()
+      expect(jobOf("ses_offline").phase).toBe("submitted")
+      await runner.runOnce()
+      await engine.pollOnce()
+      expect((Object.values(clientState().jobs) as any[]).filter((j) => j.sessionID === "ses_offline").map((j) => j.phase)).toEqual(["applied"])
+    } finally {
+      writeFileSync(path, device)
+      sessionDir = () => join(work, ".")
+    }
+  }, 60_000)
+
+  it("follows up in the same thread on a new branch when the two sides went different ways", async () => {
+    const dir = newRepo("diverged")
+    sessionDir = () => dir
+    try {
+      await engine.handle("ses_diverged", "/handoff --branch start")
+      await runner.runOnce()
+      await engine.pollOnce()
+      const before = conversationOf("ses_diverged").branch
+      writeFileSync(join(dir, "mine.txt"), "m\n") // without taking the result
+      const threads = launches.length
+      await engine.handle("ses_diverged", "/handoff try another way")
+      await runner.runOnce()
+      expect(launches.length).toBe(threads)
+      expect(fake.sends.at(-1)!.message).toContain(`still on \`${before}\``)
+      await engine.pollOnce()
+      expect(posted.at(-1)!.text).toMatch(/fast-forwarded/)
+      expect(existsSync(join(dir, "mine.txt"))).toBe(true)
+      expect(existsSync(join(dir, "followup.txt"))).toBe(true)
+    } finally {
+      sessionDir = () => join(work, ".")
+    }
+  }, 60_000)
+
+  it("asks before sending files from outside the repository, and sends them once approved", async () => {
+    const dir = newRepo("asker")
+    const outside = join(root, "outside-files")
+    execFileSync("mkdir", ["-p", outside])
+    writeFileSync(join(outside, "notes.md"), "from elsewhere\n")
+    writeFileSync(join(outside, ".env"), "KEY=secret\n")
+    sessionDir = () => dir
+    let inputsDir = ""
+    fakeHooks.onLaunchMessage = (message) => {
+      const requests = requestsDir(message)
+      inputsDir = join(requests, "..", "inputs")
+      writeFileSync(join(requests, "need.json"), JSON.stringify({ inputs: [{ name: "notes", repo: outside, reason: "the notes" }] }))
+    }
+    try {
+      await engine.handle("ses_approve", "/handoff use the notes")
+      let done = false
+      const run = runner.runOnce().finally(() => (done = true))
+      let approved = false
+      while (!done) {
+        await engine.pollOnce()
+        const job = jobOf("ses_approve")
+        if (!approved && job.inputRequests?.some((r: any) => r.state === "awaiting-approval")) {
+          expect(existsSync(join(inputsDir, "notes"))).toBe(false)
+          await engine.handle("ses_approve", `/handoff approve ${job.id.slice(-6).toLowerCase()}`)
+          approved = true
+        }
+        await (runner as unknown as { syncRelay(): Promise<number> }).syncRelay()
+        await new Promise((r) => setTimeout(r, 50))
+      }
+      await run
+      await engine.pollOnce()
+      expect(approved).toBe(true)
+      expect(readFileSync(join(inputsDir, "notes", "notes.md"), "utf8")).toBe("from elsewhere\n")
+      expect(existsSync(join(inputsDir, "notes", ".env"))).toBe(false)
+      expect(JSON.parse(readFileSync(join(inputsDir, "receipts.json"), "utf8"))[0]).toMatchObject({ approvedBy: "user" })
+      expect(jobOf("ses_approve")).toMatchObject({ phase: "applied", inputRequests: [{ state: "received" }] })
+    } finally {
+      fakeHooks.onLaunchMessage = undefined
+      sessionDir = () => join(work, ".")
+    }
+  }, 60_000)
+
+  it("reports a failure once the relay is reachable again", async () => {
+    const r = runner as unknown as { relay: any; syncRelay(): Promise<number> }
+    await engine.handle("ses_report", "/handoff --model codex/gpt-9 nope")
+    const real = r.relay.postEvent.bind(r.relay)
+    r.relay.postEvent = async (id: string, kind: string, payload: string) => {
+      if (kind === "error") throw new shared.RelayError("network error", 0)
+      return real(id, kind, payload)
+    }
+    await runner.runOnce()
+    await engine.pollOnce()
+    expect(jobOf("ses_report").phase).toBe("submitted")
+    r.relay.postEvent = real
+    await r.syncRelay()
+    await engine.pollOnce()
+    expect(jobOf("ses_report").phase).toBe("failed")
+    expect(posted.at(-1)!.text).toMatch(/T3 doesn't offer a model/)
+  }, 60_000)
+
+  it("doesn't send a handoff cancelled while it was being prepared", async () => {
+    const dir = newRepo("cancelled")
+    sessionDir = () => dir
+    briefReply = JSON.stringify({ title: "T", slug: "t", projectName: "P", task: "A task long enough to be a brief." })
+    const before = launches.length
+    try {
+      const generate = engine as unknown as { opencode: { generate(s: string, p: string): Promise<string> } }
+      const real = generate.opencode.generate
+      generate.opencode.generate = async () => {
+        await engine.cancel(jobOf("ses_cancelled").id)
+        return briefReply!
+      }
+      await engine.handle("ses_cancelled", "/handoff never mind")
+      generate.opencode.generate = real
+      await engine.pollOnce()
+      await runner.runOnce()
+      expect(launches.length).toBe(before)
+      expect(jobOf("ses_cancelled")).toMatchObject({ phase: "cancelled" })
+      expect(jobOf("ses_cancelled").cancelUnsent).toBeUndefined()
+    } finally {
+      briefReply = null
+      sessionDir = () => join(work, ".")
+    }
+  }, 60_000)
+
+  it("keeps going when the relay missed that a job started and the agent has a question", async () => {
+    const r = runner as unknown as { relay: any; t3: any; syncRelay(): Promise<number> }
+    const real = { setStatus: r.relay.setStatus.bind(r.relay), pending: r.t3.pendingRequests, respond: r.t3.respond }
+    let missed = false
+    let answered: unknown
+    r.relay.setStatus = async (id: string, status: string, code?: string) => {
+      if (!missed) {
+        missed = true
+        throw new shared.RelayError("network error", 0)
+      }
+      return real.setStatus(id, status, code)
+    }
+    r.t3.pendingRequests = async () => (answered ? [] : ["q1"])
+    r.t3.respond = async (_t: string, _id: string, answers: unknown) => void (answered = answers)
+    fakeHooks.subagentPolls = 100_000
+    try {
+      writeFileSync(join(work, "question.txt"), "x\n")
+      await engine.handle("ses_question", "/handoff ask me")
+      let done = false
+      const run = runner.runOnce().finally(() => (done = true))
+      let replied = false
+      while (!done) {
+        await engine.pollOnce()
+        const job = jobOf("ses_question")
+        if (job.question && !replied) {
+          replied = true
+          await engine.reply(job.id, "blue")
+        }
+        if (answered) (fake as any).finishSubagents()
+        await r.syncRelay()
+        await new Promise((x) => setTimeout(x, 30))
+      }
+      await run
+      await engine.pollOnce()
+      expect(answered).toEqual({ answer: "blue" })
+      expect(jobOf("ses_question").phase).toBe("applied")
+    } finally {
+      fakeHooks.subagentPolls = undefined
+      r.relay.setStatus = real.setStatus
+      r.t3.pendingRequests = real.pending
+      r.t3.respond = real.respond
+    }
   }, 60_000)
 })

@@ -26,8 +26,9 @@ describe("handoff status display", () => {
   })
 
   it("describes a running handoff with the host's latest status", () => {
-    const v = view(job({ lastStatus: "Waiting on subagents: Astra review", brief: { title: "Roadmap", slug: "r", projectName: "", context: "reference", files: [], task: "t" } }), NOW)
-    expect(v).toMatchObject({ short: "mawvxy", title: "Roadmap", state: "running", tone: "active", age: "12m", live: true, detail: "Waiting on subagents: Astra review" })
+    const v = view(job({ received: true, lastStatus: "Waiting on subagents: Astra review", brief: { title: "Roadmap", slug: "r", projectName: "", context: "reference", files: [], task: "t" } }), NOW)
+    expect(v).toMatchObject({ short: "mawvxy", title: "Roadmap", state: "received", tone: "active", age: "12m", live: true, detail: "Waiting on subagents: Astra review" })
+    expect(view(job({}), NOW).state).toBe("sent") // on the relay, not with T3 yet
   })
 
   it("puts a question from the host first", () => {
@@ -52,6 +53,6 @@ describe("handoff status display", () => {
   it("lists live handoffs first across sessions", () => {
     const done = job({ id: "01DONE00000000000000000000", phase: "applied", createdAt: NOW - 60_000, sessionID: "ses_b" })
     const failed = job({ id: "01FAIL00000000000000000000", phase: "failed", createdAt: NOW - 30_000, sessionID: "ses_c", lastStatus: "boom" })
-    expect(allViews([done, job({ createdAt: NOW - 3600_000 }), failed], NOW).map((v) => v.state)).toEqual(["running", "failed", "done"])
+    expect(allViews([done, job({ createdAt: NOW - 3600_000 }), failed], NOW).map((v) => v.state)).toEqual(["sent", "failed", "done"])
   })
 })

@@ -14,7 +14,19 @@ export interface FakeLaunch {
   args: Record<string, any>
 }
 
+/** What T3 offers without a search, like the real list: current models only. */
+export const CATALOG = [
+  { instanceId: "claudeAgent", model: "claude-opus-5-6", driver: "claudeAgent" },
+  { instanceId: "claudeAgent", model: "claude-opus-5-5", driver: "claudeAgent" },
+  { instanceId: "claudeAgent", model: "claude-fable-5-2", driver: "claudeAgent" },
+  { instanceId: "codex", model: "gpt-6.1-sol", driver: "codex" },
+  { instanceId: "codex", model: "gpt-6-sol", driver: "codex" },
+  { instanceId: "antigravity", model: "claude-opus-5-6", driver: "antigravity" },
+]
+
 export interface FakeHooks {
+  /** This many waits fail as if T3 were restarting. */
+  failWaits?: number
   onLaunch?: () => void
   /**
    * Simulate an async subagent: the lead's run ends while the subagent is still
@@ -22,9 +34,9 @@ export interface FakeHooks {
    */
   subagentPolls?: number
   /**
-   * Simulate a subagent's wake-up that T3 cancelled before it started because the
-   * lead was still busy: t3_thread_wait reports that cancelled run while the lead's
-   * own run keeps going for this many status checks, then commits and finishes.
+   * Simulate a subagent's wake-up that T3 cancelled before it started because the lead was
+   * still busy: it is the newest run, while the lead's own run keeps going for this many
+   * waits, then commits and finishes.
    */
   leadStillRunningPolls?: number
   /** Called with the first message and the worktree, like an agent reading its prompt. */
@@ -37,7 +49,7 @@ export interface FakeHooks {
 
 export function createFakeT3(worktreesDir: string, hooks: FakeHooks = {}) {
   const projects = new Map<string, string>()
-  const threads = new Map<string, { worktree: string; branch: string; title: string; projectId: string; run: number; text: string; asked?: string }>()
+  const threads = new Map<string, { worktree: string; branch: string; title: string; projectId: string; run: number; text: string; asked?: string; requestId?: string }>()
   const sends: Array<{ threadId: string; message: string }> = []
   const commitIn = (worktree: string, file: string, line: string, subject: string) => {
     const prev = existsSync(join(worktree, file)) ? readFileSync(join(worktree, file), "utf8") : ""
@@ -59,6 +71,9 @@ export function createFakeT3(worktreesDir: string, hooks: FakeHooks = {}) {
       if (busy) busyThreads.add(threadId)
       else busyThreads.delete(threadId)
     },
+    finishSubagents() {
+      for (const id of subagents.keys()) subagents.set(id, 0)
+    },
     /** Simulate the user replying to the agent in T3 itself: a new run, optionally with a commit. */
     simulateReply(threadId: string, opts: { commit?: string; text?: string; asked?: string } = {}) {
       const t = threads.get(threadId)!
@@ -72,9 +87,12 @@ export function createFakeT3(worktreesDir: string, hooks: FakeHooks = {}) {
       projects.set(id, root)
       return { id, title, workspaceRoot: root }
     },
-    async findThreadByTitle(projectId: string, titleContains: string) {
-      for (const [threadId, t] of threads) if (t.projectId === projectId && t.title.includes(titleContains)) return { threadId } as never
+    async findLaunch(projectId: string, clientRequestId: string) {
+      for (const [threadId, t] of threads) if (t.projectId === projectId && t.requestId === clientRequestId) return threadId
       return undefined
+    },
+    async catalog(search?: string) {
+      return search ? [...CATALOG, { instanceId: "claudeAgent", model: "claude-opus-4-8", driver: "claudeAgent" }].filter((m) => m.model.includes(search)) : CATALOG
     },
     async launch(args: Record<string, any>) {
       const ws = args.workspaceStrategy
@@ -88,7 +106,7 @@ export function createFakeT3(worktreesDir: string, hooks: FakeHooks = {}) {
       sh(worktree, "-c", "user.name=Agent", "-c", "user.email=a@x", "commit", "-q", "-m", `Agent: update ${file}`)
       writeFileSync(join(worktree, "NOTES.md"), "left uncommitted\n")
       const threadId = `thread-${threads.size + 1}`
-      threads.set(threadId, { worktree, branch: ws.branch, title: args.title, projectId: args.projectId, run: 1, text: hooks.launchText ?? "Made the requested change and left notes. Verified by reading the file." })
+      threads.set(threadId, { worktree, branch: ws.branch, title: args.title, projectId: args.projectId, requestId: args.clientRequestId, run: 1, text: hooks.launchText ?? "Made the requested change and left notes. Verified by reading the file." })
       hooks.onLaunchMessage?.(args.message, worktree)
       launches.push({ message: args.message, branch: ws.branch, baseRef: ws.baseRef, title: args.title, args })
       if (hooks.subagentPolls) subagents.set(threadId, hooks.subagentPolls)
@@ -96,11 +114,39 @@ export function createFakeT3(worktreesDir: string, hooks: FakeHooks = {}) {
       hooks.onLaunch?.()
       return threadId
     },
-    async wait(threadId: string, timeoutMs: number) {
-      // Like T3: waits over 45 s are refused.
+    /** Like t3_thread_wait with untilDelegatedWorkSettled: `resultRun` only once everything the run started has ended. */
+    async wait(threadId: string, timeoutMs: number, runId?: string) {
       if (timeoutMs > 45_000) throw new Error(`invalid_request: timeoutMs (${timeoutMs}) exceeds the 45000 ms maximum for t3_thread_wait`)
-      const status = leadRunning.has(threadId) ? "cancelled" : "completed"
-      return { threadId, runId: `r${threads.get(threadId)?.run ?? 1}`, status, timedOut: false }
+      if (hooks.failWaits) {
+        hooks.failWaits--
+        throw new Error("fetch failed")
+      }
+      const t = threads.get(threadId)!
+      const latest = `r${t.run}`
+      if (busyThreads.has(threadId)) return { threadId, runId: latest, status: "running", timedOut: true }
+      const lead = leadRunning.get(threadId)
+      if (lead !== undefined) {
+        if (lead > 0) {
+          leadRunning.set(threadId, lead - 1)
+          return { threadId, runId: "wakeup", status: "cancelled", timedOut: true }
+        }
+        leadRunning.delete(threadId)
+        commitIn(t.worktree, "lead.txt", "finished", "Lead: finish after the subagent reported")
+      }
+      const left = subagents.get(threadId)
+      if (left !== undefined) {
+        if (left > 0) {
+          subagents.set(threadId, left - 1)
+          await new Promise((r) => setTimeout(r, 5))
+          return { threadId, runId: latest, status: "completed", timedOut: true }
+        }
+        subagents.delete(threadId)
+        writeFileSync(join(t.worktree, "subagent.txt"), "from the subagent\n")
+        sh(t.worktree, "add", "subagent.txt")
+        sh(t.worktree, "-c", "user.name=Agent", "-c", "user.email=a@x", "commit", "-q", "-m", "Subagent: add subagent.txt")
+      }
+      const run = runId ?? latest
+      return { threadId, runId: run, status: "completed", timedOut: false, resultRun: { runId: run, status: "completed" } }
     },
     configures: [] as Array<{ threadId: string; modelSelection: Record<string, unknown> }>,
     async configure(threadId: string, modelSelection: Record<string, unknown>) {
@@ -113,35 +159,14 @@ export function createFakeT3(worktreesDir: string, hooks: FakeHooks = {}) {
       commitIn(t.worktree, "followup.txt", `follow-up ${sends.length}`, `Agent: follow-up ${sends.length}`)
       t.run++
       t.text = `Handled follow-up ${sends.length}.`
+      return `r${t.run}`
     },
     async activeSubagents(_projectId: string, threadId: string) {
-      const left = subagents.get(threadId)
-      if (left === undefined) return []
-      if (left > 0) {
-        subagents.set(threadId, left - 1)
-        return [{ threadId: `${threadId}-sub`, title: "Sol: implement", status: "running" }]
-      }
-      subagents.delete(threadId)
-      const { worktree } = threads.get(threadId)!
-      writeFileSync(join(worktree, "subagent.txt"), "from the subagent\n")
-      sh(worktree, "add", "subagent.txt")
-      sh(worktree, "-c", "user.name=Agent", "-c", "user.email=a@x", "commit", "-q", "-m", "Subagent: add subagent.txt")
-      return []
+      return subagents.has(threadId) ? [{ threadId: `${threadId}-sub`, title: "Sol: implement", status: "running" }] : []
     },
     async thread(threadId: string) {
       const t = threads.get(threadId)!
       return { threadId, projectId: t.projectId, title: t.title, status: busyThreads.has(threadId) ? "running" : "completed", branch: t.branch, worktreePath: t.worktree, pendingRequestCount: 0, latestRunId: `r${t.run}` }
-    },
-    async finalRunStatus(threadId: string) {
-      const left = leadRunning.get(threadId)
-      if (left === undefined) return "completed"
-      if (left > 0) {
-        leadRunning.set(threadId, left - 1)
-        return "running"
-      }
-      leadRunning.delete(threadId)
-      commitIn(threads.get(threadId)!.worktree, "lead.txt", "finished", "Lead: finish after the subagent reported")
-      return "completed"
     },
     async lastUserMessage(threadId: string) {
       return threads.get(threadId)?.asked ?? ""

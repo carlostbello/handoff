@@ -90,6 +90,54 @@ describe.skipIf(!url)("relay smoke", () => {
     await expect(device.listJobs()).rejects.toSatisfy((e: unknown) => e instanceof RelayError && e.status === 401)
   }, 60_000)
 
+  it("resumes downloads from a byte offset, and accepts a repeated completion", async () => {
+    const host = new HostClient({ url: url!, token: hostToken, retries: 0 })
+    const keys = await generateKeyPair()
+    await host.setHostKey(keys.publicKey)
+    const dk = await generateKeyPair()
+    const paired = await DeviceClient.pair({ url: url!, headers: ipHeaders }, { code: (await host.createPairing()).code, name: "range", publicKey: dk.publicKey })
+    const id = ulid()
+    await host.createJob(id, paired.deviceId)
+    const data = randomBytes(9 * 1024 * 1024) // two parts
+    const auth = { authorization: `Bearer ${hostToken}`, "content-type": "application/json" }
+    let complete = ""
+    const spy = new HostClient({ url: url!, token: hostToken, fetch: ((u: string, init: RequestInit) => {
+      if (u.endsWith("/complete")) complete = init.body as string
+      return fetch(u, init)
+    }) as typeof fetch })
+    await spy.uploadResult(id, data)
+    // As if the answer to the first call had been lost.
+    const again = await fetch(`${url}/v1/host/jobs/${id}/result/complete`, { method: "POST", headers: auth, body: complete })
+    expect(again.status).toBe(200)
+    expect(((await again.json()) as { status: string }).status).toBe("done")
+    const other = await fetch(`${url}/v1/host/jobs/${id}/result/complete`, { method: "POST", headers: auth, body: JSON.stringify({ parts: [], size: 1 }) })
+    expect(other.status).toBe(409)
+
+    // An upload the storage has forgotten starts over instead of failing for good.
+    const id2 = ulid()
+    await host.createJob(id2, paired.deviceId)
+    let broke = false
+    const interrupted = new HostClient({ url: url!, token: hostToken, retries: 1, fetch: (async (u: string, init: RequestInit) => {
+      if (u.endsWith("/parts/2") && !broke) {
+        broke = true
+        return Response.json({ error: "the earlier upload is gone", code: "upload_restart" }, { status: 409 })
+      }
+      return fetch(u, init)
+    }) as typeof fetch })
+    await interrupted.uploadResult(id2, data)
+    expect((await host.jobs("done")).some((j) => j.id === id2)).toBe(true)
+
+    const get = (range: string) => fetch(`${url}/v1/jobs/${id}/result`, { headers: { authorization: `Bearer ${paired.token}`, range } })
+    const from = 5_000_000
+    const rest = await get(`bytes=${from}-`)
+    expect(rest.status).toBe(206)
+    expect(Buffer.from(await rest.arrayBuffer()).equals(Buffer.from(data.subarray(from)))).toBe(true)
+    const nothing = await get(`bytes=${data.length}-`)
+    expect([nothing.status, (await nothing.arrayBuffer()).byteLength]).toEqual([206, 0])
+    expect((await get(`bytes=${data.length + 1}-`)).status).toBe(416)
+    await host.revokeDevice(paired.deviceId)
+  }, 60_000)
+
   it("pushes job notifications over the websocket", async () => {
     const host = new HostClient({ url: url!, token: hostToken, retries: 0 })
     const keys = await generateKeyPair()

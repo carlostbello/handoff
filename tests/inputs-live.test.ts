@@ -2,7 +2,7 @@
 // real relay and the T3 Code on this machine, using the daemon's T3 login (read-only).
 // Checks that a real model asks for a branch it doesn't have, gets it, and finishes; and that
 // it ends BLOCKED when what it needs can't be sent.
-// RELAY_URL=http://localhost:8787 HOST_TOKEN=... LIVE_T3=1 npx vitest run tests/inputs-live
+// RELAY_URL=http://localhost:8787 HOST_TOKEN=... LIVE_T3=1 [LIVE_MODEL=sonnet] npx vitest run tests/inputs-live
 import { execFileSync } from "node:child_process"
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
@@ -61,9 +61,7 @@ describe.skipIf(!url || !live)("agent-driven handoff with a real T3 agent", () =
       reposDir: join(root, "host-repos"),
       jobsDir,
       t3: real.t3,
-      model: real.model,
-      leadModels: [],
-      subagentModels: [],
+      model: process.env.LIVE_MODEL ?? "opus",
       jobTimeoutMinutes: 15,
     })
 

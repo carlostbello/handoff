@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto"
 import { mkdir, readFile, rename, writeFile, chmod } from "node:fs/promises"
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
@@ -33,15 +34,12 @@ export interface DaemonConfig {
     tokenExpiresAt?: number
   }
   // ----- agent settings (see settings.ts; `handoff-daemon config`) -----
-  /** Default lead model for handoff threads; null uses T3's default for the project. */
-  model: ModelSelection | null
-  /** Other models a handoff may pick as its lead (by --model or by naming one in the request). */
-  leadModels: ModelSelection[]
-  /** Models the agent may delegate subtasks to with T3's delegate_task. */
-  subagentModels: ModelSelection[]
-  /** Allow every model T3 offers, not just the lists above (which then only set the default and name priority). */
-  allModels: boolean
-  /** Extra names for models, e.g. { "big brain": "claudeAgent/claude-opus-5-5" }. Short names are derived automatically. */
+  /**
+   * Default lead model: a name such as "opus" (the newest version T3 offers), a full spec to pin one
+   * version, or null for T3's own default.
+   */
+  model: string | ModelSelection | null
+  /** Extra names for models, e.g. { "big brain": "opus" }. Short names work without this. */
   aliases: Record<string, string>
   runtimeMode: RuntimeMode
   interactionMode: InteractionMode
@@ -63,15 +61,12 @@ export function defaultConfig(): Omit<DaemonConfig, "relayUrl" | "hostToken" | "
     jobsDir: join(STATE_DIR, "jobs"),
     t3: { runtimeFile: join(homedir(), ".t3", "userdata", "server-runtime.json") },
     model: null,
-    leadModels: [],
-    subagentModels: [],
-    allModels: true,
     aliases: {},
     runtimeMode: "full-access",
     interactionMode: "default",
     branchPrefix: "handoff/",
     instructions: "",
-    promptTranscriptChars: 4_000,
+    promptTranscriptChars: 1_500,
     concurrency: 2,
     jobTimeoutMinutes: 240,
   }
@@ -79,7 +74,8 @@ export function defaultConfig(): Omit<DaemonConfig, "relayUrl" | "hostToken" | "
 
 export async function writeJsonAtomic(path: string, value: unknown, mode = 0o600): Promise<void> {
   await mkdir(dirname(path), { recursive: true, mode: 0o700 })
-  const tmp = `${path}.${process.pid}.tmp`
+  // Unique per write: two saves at once must not rename each other's file away.
+  const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`
   await writeFile(tmp, JSON.stringify(value, null, 2) + "\n", { mode })
   await chmod(tmp, mode)
   await rename(tmp, path)

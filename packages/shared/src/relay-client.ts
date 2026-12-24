@@ -33,11 +33,30 @@ export interface RelayClientOptions {
   headers?: Record<string, string>
   fetch?: typeof fetch
   retries?: number
+  /** Give up on a download attempt after this long without a byte. */
+  idleTimeoutMs?: number
   /** Per-attempt limit, so a connection that dies mid-request (sleep, network change) can't hang a caller. */
   timeoutMs?: number
 }
 
+/** Where a download keeps what it has so far, so a later attempt continues instead of starting over. */
+export interface DownloadStore {
+  size(): Promise<number>
+  append(bytes: Uint8Array): Promise<void>
+  read(): Promise<Uint8Array>
+  clear(): Promise<void>
+}
+
+export interface TransferOptions {
+  /** Called as bytes move, so a caller can tell slow from stuck. */
+  onProgress?: () => void
+}
+
 const DEFAULT_TIMEOUT_MS = 120_000
+/** A download may take as long as it needs, but not go this long without a byte. */
+const DOWNLOAD_IDLE_MS = 60_000
+/** Write downloaded bytes to the store in steps of about this size. */
+const DOWNLOAD_STEP = 1024 * 1024
 /** Jobs a client still has to act on (matches the relay's /v1/sync). */
 const OPEN_STATUSES: readonly JobStatus[] = ["uploading", "queued", "claimed", "running", "needs_input", "done"]
 /** Blob parts and downloads are larger; allow for slow links. */
@@ -48,6 +67,34 @@ function describeNetworkError(err: unknown): string {
   const e = err as Error & { cause?: { code?: string; message?: string } }
   const cause = e.cause?.code ?? e.cause?.message
   return cause && !e.message.includes(cause) ? `${e.message} (${cause})` : e.message
+}
+
+/** The relay's `{ error, code }` answer as an error. */
+async function relayError(method: string, path: string, res: Response): Promise<RelayError> {
+  let code: string | undefined
+  let message = `${method} ${path} -> ${res.status}`
+  try {
+    const parsed = (await res.json()) as { error?: string; code?: string }
+    if (parsed.error) message += `: ${parsed.error}`
+    code = parsed.code
+  } catch {}
+  return new RelayError(message, res.status, code)
+}
+
+function memoryStore(): DownloadStore {
+  let chunks: Uint8Array[] = []
+  const size = () => chunks.reduce((n, c) => n + c.length, 0)
+  return {
+    size: async () => size(),
+    append: async (bytes) => void chunks.push(bytes),
+    clear: async () => void (chunks = []),
+    async read() {
+      const out = new Uint8Array(size())
+      let at = 0
+      for (const c of chunks) out.set(c, (at += c.length) - c.length)
+      return out
+    },
+  }
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
@@ -81,14 +128,7 @@ class BaseClient {
         continue
       }
       if (res.ok) return res
-      let code: string | undefined
-      let message = `${method} ${path} -> ${res.status}`
-      try {
-        const data = (await res.json()) as { error?: string; code?: string }
-        if (data.error) message += `: ${data.error}`
-        code = data.code
-      } catch {}
-      const err = new RelayError(message, res.status, code)
+      const err = await relayError(method, path, res)
       if (!err.retryable || attempt >= retries) throw err
       await sleep(Math.min(30_000, 500 * 2 ** attempt))
     }
@@ -98,21 +138,105 @@ class BaseClient {
     return (await (await this.request(method, path, body)).json()) as T
   }
 
-  protected async uploadBlob(prefix: string, data: Uint8Array): Promise<void> {
+  protected async uploadBlob(prefix: string, data: Uint8Array, opts: TransferOptions = {}): Promise<void> {
+    try {
+      await this.uploadParts(prefix, data, opts)
+    } catch (err) {
+      // The storage dropped the upload midway; its parts are gone.
+      if (!(err instanceof RelayError && err.code === "upload_restart")) throw err
+      await this.uploadParts(prefix, data, opts)
+    }
+  }
+
+  private async uploadParts(prefix: string, data: Uint8Array, opts: TransferOptions): Promise<void> {
     const parts: UploadedPart[] = []
     const count = Math.max(1, Math.ceil(data.length / PART_SIZE))
     for (let i = 0; i < count; i++) {
       const chunk = new Uint8Array(data.subarray(i * PART_SIZE, (i + 1) * PART_SIZE)) as Bytes
       const res = await this.request("PUT", `${prefix}/parts/${i + 1}`, chunk, undefined, BLOB_TIMEOUT_MS)
       parts.push((await res.json()) as UploadedPart)
+      opts.onProgress?.()
     }
     const complete: CompleteUploadRequest = { parts, size: data.length }
     await this.request("POST", `${prefix}/complete`, complete)
   }
 
-  protected async downloadBlob(path: string): Promise<Bytes> {
-    const res = await this.request("GET", path, undefined, undefined, BLOB_TIMEOUT_MS)
-    return new Uint8Array(await res.arrayBuffer()) as Bytes
+  /**
+   * Download a blob, continuing after a dropped connection from the bytes already received.
+   * Gives up after several attempts in a row without progress; `store` keeps the rest for next time.
+   */
+  protected async downloadBlob(path: string, opts: TransferOptions & { store?: DownloadStore } = {}): Promise<Bytes> {
+    const store = opts.store ?? memoryStore()
+    const retries = this.opts.retries ?? 4
+    for (let attempt = 0; ; attempt++) {
+      const from = await store.size()
+      try {
+        await this.downloadFrom(path, from, store, opts.onProgress)
+        return (await store.read()) as Bytes
+      } catch (err) {
+        if (err instanceof RelayError && !err.retryable) throw err
+        const error = err instanceof RelayError ? err : new RelayError(`network error: ${describeNetworkError(err)}`, 0)
+        if ((await store.size()) > from) attempt = -1
+        else if (attempt >= retries) throw error
+        await sleep(Math.min(30_000, 500 * 2 ** Math.max(0, attempt)))
+      }
+    }
+  }
+
+  private async downloadFrom(path: string, from: number, store: DownloadStore, onProgress?: () => void): Promise<void> {
+    const abort = new AbortController()
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const alive = () => {
+      if (timer !== undefined) clearTimeout(timer)
+      timer = setTimeout(() => abort.abort(new Error(`no data for ${(this.opts.idleTimeoutMs ?? DOWNLOAD_IDLE_MS) / 1000}s`)), this.opts.idleTimeoutMs ?? DOWNLOAD_IDLE_MS)
+    }
+    alive()
+    try {
+      const headers: Record<string, string> = { ...this.opts.headers, ...(from ? { range: `bytes=${from}-` } : {}) }
+      if (this.opts.token) headers.authorization = `Bearer ${this.opts.token}`
+      const res = await (this.opts.fetch ?? fetch)(this.base + path, { headers, signal: abort.signal })
+      // The stored part doesn't fit this blob (e.g. it was replaced): start over.
+      if (res.status === 416) {
+        await store.clear()
+        throw new RelayError(`GET ${path} -> 416`, 503)
+      }
+      if (!res.ok) throw await relayError("GET", path, res)
+      // An older relay ignores the range and sends everything.
+      if (from && res.status !== 206) await store.clear()
+      const start = from && res.status === 206 ? from : 0
+      // With a content encoding, the header counts the encoded bytes, not the ones read here.
+      const length = res.headers.get("content-encoding") ? NaN : Number(res.headers.get("content-length") ?? NaN)
+      let received = 0
+      let pending: Uint8Array[] = []
+      let pendingSize = 0
+      const flush = async () => {
+        if (!pendingSize) return
+        const chunk = new Uint8Array(pendingSize)
+        let at = 0
+        for (const p of pending) chunk.set(p, (at += p.length) - p.length)
+        pending = []
+        pendingSize = 0
+        await store.append(chunk)
+        onProgress?.()
+      }
+      const reader = res.body!.getReader()
+      try {
+        for (;;) {
+          const { done, value } = await reader.read()
+          if (done) break
+          alive()
+          received += value.length
+          pending.push(value)
+          pendingSize += value.length
+          if (pendingSize >= DOWNLOAD_STEP) await flush()
+        }
+      } finally {
+        await flush()
+      }
+      if (Number.isFinite(length) && received !== length) throw new Error(`connection closed after ${start + received} of ${start + length} bytes`)
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
+    }
   }
 
   async health(): Promise<{ ok: boolean; hostKey: boolean }> {
@@ -131,8 +255,8 @@ export class DeviceClient extends BaseClient {
     return (await this.json<CreateJobResponse>("POST", "/v1/jobs", { id })).job
   }
 
-  async uploadRequest(jobId: string, sealed: Uint8Array): Promise<void> {
-    await this.uploadBlob(`/v1/jobs/${jobId}/request`, sealed)
+  async uploadRequest(jobId: string, sealed: Uint8Array, opts?: TransferOptions): Promise<void> {
+    await this.uploadBlob(`/v1/jobs/${jobId}/request`, sealed, opts)
   }
 
   async getJob(jobId: string): Promise<JobRecord> {
@@ -143,8 +267,8 @@ export class DeviceClient extends BaseClient {
     return (await this.json<{ jobs: JobRecord[] }>("GET", "/v1/jobs")).jobs
   }
 
-  async downloadResult(jobId: string): Promise<Bytes> {
-    return this.downloadBlob(`/v1/jobs/${jobId}/result`)
+  async downloadResult(jobId: string, opts?: TransferOptions & { store?: DownloadStore }): Promise<Bytes> {
+    return this.downloadBlob(`/v1/jobs/${jobId}/result`, opts)
   }
 
   async ack(jobId: string): Promise<void> {

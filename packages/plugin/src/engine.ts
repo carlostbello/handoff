@@ -3,7 +3,7 @@
 // opencode only through `Opencode`, which keeps it testable outside opencode.
 
 import { hostname } from "node:os"
-import { mkdir, rm } from "node:fs/promises"
+import { mkdir, readFile, rm } from "node:fs/promises"
 import { join } from "node:path"
 import {
   DeviceClient,
@@ -38,6 +38,7 @@ import {
   type RelayEvent,
   type ReplyPayload,
   type RequestManifest,
+  type ResendRequest,
   type ResultManifest,
   type StatusPayload,
 } from "@handoff/shared"
@@ -47,18 +48,23 @@ import { briefPrompt, parseBrief } from "./brief.js"
 import { PLUGIN_VERSION } from "./version.js"
 import { packInputs, reviewInputs, type ReviewedInput } from "./inputs.js"
 import { summarizeSkipped } from "./secrets.js"
-import { adoptSnapshot, applyResult, createBundle, deleteRef, repoTop, takeSnapshot, type ApplyOutcome } from "./repo.js"
+import { view } from "./status.js"
+import { MissingCommitsError, adoptSnapshot, applyResult, commitsHere, createBundle, deleteRef, repoTop, takeSnapshot, type ApplyOutcome } from "./repo.js"
 import {
   DEFAULT_SETTINGS,
   WORK_DIR,
   acquireLease,
+  fileStore,
   loadConfig,
   loadSettings,
   loadState,
   mutateState,
   releaseLease,
+  requestFile,
+  resultFile,
   saveConfig,
   saveSettings,
+  saveTransit,
   updateJob,
   type ClientSettings,
   type DeviceConfig,
@@ -67,7 +73,7 @@ import {
 } from "./store.js"
 
 export interface Opencode {
-  /** Client software reported to the host, e.g. "opencode-handoff/0.7.0". */
+  /** Client software reported to the host, e.g. "opencode-handoff/0.8.0". */
   client?: string
   /** Name of the app the user talks to, for messages (default "opencode"). */
   readonly app?: string
@@ -98,6 +104,20 @@ const BRIEF_ATTEMPTS = 2
 const LEASE_MS = 60_000
 /** Longer than any single relay call may take (blob transfers allow 15 minutes). */
 const POLL_STUCK_MS = 20 * 60_000
+/** How often a long step says it is still alive, and how long without that means its process died. */
+const ALIVE_EVERY_MS = 20_000
+const DEAD_AFTER_MS = 90_000
+/** Interrupted handoffs older than this are not sent on their own any more: the code has moved on. */
+const RESUME_WINDOW_MS = 24 * 60 * 60 * 1000
+/** Pauses before trying a failed step again; the last one repeats a few times, then it's once a day. */
+const RETRY_MS = [15_000, 60_000, 5 * 60_000, 15 * 60_000, 60 * 60_000]
+const DAY_MS = 24 * 60 * 60 * 1000
+/** Tell the user about a result that can't be applied after this many tries. */
+const TELL_AFTER = 3
+/** Material being sent right now by any engine in this process. */
+const sending = new Set<string>()
+/** Handoffs being packed or uploaded right now by any engine in this process. */
+const submitting = new Set<string>()
 
 const short = (id: string) => id.slice(-6).toLowerCase()
 
@@ -117,8 +137,6 @@ export class Engine {
   private polling = false
   private pollStartedAt = 0
   private pollPass = 0
-  /** Finished relay jobs that aren't updates for this machine (e.g. results whose local record is gone). */
-  private readonly unclaimable = new Set<string>()
   /** Only a started engine polls; command-handling engines stay passive. */
   private stopped = true
 
@@ -191,7 +209,9 @@ export class Engine {
           // A notice, not a queued message: queued messages reach the agent one turn each, so a stale
           // "handed off" note would cost a turn ahead of the result. The result message says it all.
           await say(
-            `Handed off as job \`${short(job.id)}\`. The host will pick it up${job.instructions ? "" : " and continue this session's work"}. ` +
+            (job.phase === "uploading"
+              ? `Handoff \`${short(job.id)}\` is saved here and will be sent as soon as the relay can be reached. `
+              : `Sent as handoff \`${short(job.id)}\`. You'll see "Received" when T3 on the host starts on it. `) +
               `Results land back here automatically, even if this machine sleeps or goes offline in the meantime. Use \`/handoff status\` to check progress.` +
               sentNote(job),
           )
@@ -258,9 +278,12 @@ export class Engine {
       ...(model ? { model } : {}),
       apply: options.apply ?? settings.apply,
       createdAt: Date.now(),
+      aliveAt: Date.now(),
       ...(retryOf ? { retryOf: retryOf.id } : {}),
     }
     await mutateState((s) => void (s.jobs[id] = job))
+    submitting.add(id)
+    const alive = setInterval(() => void updateJob(id, { aliveAt: Date.now() }).catch(() => {}), ALIVE_EVERY_MS)
 
     // Inputs that need the user's approval; delivered to the running handoff if they give it.
     let asks: InputSpec[] = []
@@ -321,14 +344,24 @@ export class Engine {
         ...(snap.skipped.length ? { skipped: snap.skipped } : {}),
       }
       const sealed = await seal(packContainer(manifest, concat([bundle, ...inputBundles])), config.hostPublicKey, config.keys, sealContext.request(id))
-      await updateJob(id, { phase: "uploading" })
-      await relay.createJob(id)
-      await relay.uploadRequest(id, sealed)
-      await updateJob(id, { phase: "submitted", lastStatus: "queued for the host" })
+      // Kept on disk (still sealed) until the relay has it, so an interrupted upload continues as this same job.
+      await saveTransit(requestFile(id), sealed)
+      if (!(await this.changePhase(id, ["packing"], { phase: "uploading" }))) throw new Error("it was cancelled before it was sent")
+      await this.upload(relay, id).catch(async (err: unknown) => {
+        if (!(err instanceof RelayError && err.retryable)) throw err
+        // Nobody is working on it now, so the next poll may pick it up.
+        clearInterval(alive)
+        await updateJob(id, { aliveAt: 0 })
+        this.warn(`couldn't send the handoff yet: ${err.message}`, { id, sessionID })
+      })
     } catch (err) {
-      await updateJob(id, { phase: "failed", lastStatus: (err as Error).message })
+      await this.changePhase(id, ["packing", "uploading"], { phase: "failed", lastStatus: (err as Error).message })
+      await rm(requestFile(id), { force: true })
       this.warn(`handoff failed before reaching the host: ${(err as Error).message}`, { id, sessionID })
       throw err
+    } finally {
+      clearInterval(alive)
+      submitting.delete(id)
     }
     if (asks.length) {
       const req: InputRequest = { id: ulid(), inputs: asks, state: "awaiting-approval", createdAt: Date.now() }
@@ -337,6 +370,104 @@ export class Engine {
     }
     this.kick()
     return (await loadState()).jobs[id]!
+  }
+
+  /** Move a job on, unless something else (a cancel, another engine) already did. */
+  private async changePhase(id: string, from: DeviceJob["phase"][], patch: Partial<DeviceJob>): Promise<boolean> {
+    return mutateState((s) => {
+      const job = s.jobs[id]
+      if (!job || !from.includes(job.phase)) return false
+      Object.assign(job, patch, { updatedAt: Date.now() })
+      return true
+    })
+  }
+
+  /** Send a packed handoff. Repeating it is safe: the relay says what it already has. */
+  private async upload(relay: DeviceClient, id: string, onProgress?: () => void): Promise<void> {
+    try {
+      if ((await loadState()).jobs[id]?.phase !== "uploading") return
+      const record = await relay.createJob(id)
+      if (record.status === "uploading") {
+        await relay.uploadRequest(id, await readFile(requestFile(id)), onProgress ? { onProgress } : {}).catch(async (err: unknown) => {
+          // Refused because the relay already has all of it.
+          const now = err instanceof RelayError && err.status === 409 ? await relay.getJob(id) : null
+          if (!now || now.status === "uploading" || now.status === "cancelled") throw err
+        })
+      }
+    } catch (err) {
+      if (err instanceof RelayError && err.retryable) await updateJob(id, { lastStatus: `waiting for the relay (${err.message}); it is sent when the relay can be reached` })
+      throw err
+    }
+    await this.changePhase(id, ["uploading"], { phase: "submitted", lastStatus: "on the relay, waiting for the host" })
+    await rm(requestFile(id), { force: true })
+  }
+
+  /** A handoff whose packing or upload was cut short: the relay was unreachable, or its process ended. */
+  private async resumeSubmit(relay: DeviceClient, id: string): Promise<void> {
+    // Read now: earlier work in this pass may have taken a while.
+    const job = (await loadState()).jobs[id]
+    if (!job || !["packing", "uploading"].includes(job.phase) || submitting.has(id)) return
+    if (Date.now() - (job.aliveAt ?? job.createdAt) < DEAD_AFTER_MS) return
+    if (job.phase === "uploading" && (await fileStore(requestFile(id)).size()) > 0) {
+      submitting.add(id)
+      try {
+        await this.attempt(id, () => this.upload(relay, id, () => this.progress()), async (err) => {
+          if (err instanceof RelayError && err.retryable) return
+          if (!(await this.changePhase(id, ["uploading"], { phase: "failed", lastStatus: err.message }))) return
+          await rm(requestFile(id), { force: true })
+          await this.postToSession(job, `Handoff \`${short(id)}\` couldn't be sent: ${err.message}`, false)
+        })
+      } finally {
+        submitting.delete(id)
+      }
+      return
+    }
+    // Nothing sealed to send: start over from the saved snapshot, unless that is no longer what the user would expect.
+    const recent = Date.now() - job.createdAt < RESUME_WINDOW_MS
+    const again = !!job.snapshot && recent
+    const mine = await this.changePhase(id, ["packing", "uploading"], { phase: "failed", lastStatus: again ? "interrupted before it was sent; sent again as a new job" : "interrupted before it was sent" })
+    if (!mine) return
+    if (again) await this.submit(job.sessionID, job.instructions, jobOptions(job), job).catch((err: unknown) => this.warn(`resubmit failed: ${(err as Error).message}`))
+    else if (recent) await this.postToSession(job, `Handoff \`${short(id)}\` was interrupted before it was sent. Run \`/handoff\` again to send it.`, false)
+  }
+
+  private async sendCancel(config: DeviceConfig, relay: DeviceClient, id: string): Promise<void> {
+    await relay.postEvent(id, "cancel", await sealJson({ reason: "user" }, config.hostPublicKey, config.keys, sealContext.event("cancel", id)))
+  }
+
+  /** Cancels the relay couldn't be told about yet. The job may have reached it all the same. */
+  private async sendCancels(config: DeviceConfig, relay: DeviceClient): Promise<void> {
+    for (const job of Object.values((await loadState()).jobs).filter((j) => j.cancelUnsent && !submitting.has(j.id))) {
+      try {
+        await this.sendCancel(config, relay, job.id)
+      } catch (err) {
+        // 404: it never got there.
+        if (!(err instanceof RelayError && err.status === 404)) continue
+      }
+      await updateJob(job.id, { cancelUnsent: undefined })
+    }
+  }
+
+  /**
+   * Run a step that may fail, spacing out repeats. One bad job never holds up the others: the error
+   * is recorded and the step comes up again after a pause.
+   */
+  private async attempt(id: string, step: () => Promise<void>, onError?: (err: Error, count: number) => Promise<void>): Promise<void> {
+    const before = (await loadState()).retries?.[id]
+    if (before && Date.now() < before.nextAt) return
+    try {
+      await step()
+      if (before) await mutateState((s) => void delete s.retries?.[id])
+    } catch (e) {
+      const err = e as Error
+      const count = (before?.count ?? 0) + 1
+      // An outage is over when it's over; only count toward the long pauses what fails for other reasons.
+      const outage = err instanceof RelayError && err.retryable
+      const wait = !outage && count > RETRY_MS.length + 5 ? DAY_MS : RETRY_MS[Math.min(count, outage ? 3 : RETRY_MS.length) - 1]!
+      await mutateState((s) => void ((s.retries ??= {})[id] = { count, nextAt: Date.now() + wait, message: err.message }))
+      this.warn(`${id}: ${err.message} (attempt ${count})`)
+      await onError?.(err, count).catch((x: unknown) => this.warn(`${id}: ${(x as Error).message}`))
+    }
   }
 
   // ---------- the local agent's tools ----------
@@ -360,7 +491,7 @@ export class Engine {
       ...(inputs.length ? { inputs } : {}),
     }
     const job = await this.submit(sessionID, args.request?.trim() ?? "", { ...(args.model ? { model: checkModelArg(args.model) } : {}), ...(args.keepOnBranch ? { apply: "branch" } : {}), brief })
-    return `Handed off as job ${short(job.id)}.${sentNote(job)}\n\nThe host works on it in the background. Its result, or any question or request it has, arrives in this session as a message: don't poll or wait for it.`
+    return `${job.phase === "uploading" ? `Handoff ${short(job.id)} is saved and will be sent as soon as the relay can be reached.` : `Handed off as job ${short(job.id)}.`}${sentNote(job)}\n\nThe host works on it in the background. Its result, or any question or request it has, arrives in this session as a message: don't poll or wait for it.`
   }
 
   /** The `handoff_send` tool: more material or a message for this session's handoff. */
@@ -385,7 +516,8 @@ export class Engine {
       return `Some of this is outside the handed-off repository, so the user has to approve it first (they were asked with \`/handoff approve ${short(target.id)}\`). Nothing was sent yet. Don't approve on their behalf.`
     }
     await this.saveRequest(target.id, req)
-    const packed = await this.sendInputs(config, relay, target, req, reviewed, false)
+    const packed = await this.sendInputs(config, relay, target, req, reviewed, false).catch(queuedIfOffline)
+    if (!packed) return `Saved for handoff ${short(target.id)}: it's sent as soon as the relay can be reached.`
     return `Sent to handoff ${short(target.id)}: ${describePacked(packed)}`
   }
 
@@ -433,6 +565,7 @@ export class Engine {
     refuseReason?: string,
   ): Promise<Awaited<ReturnType<typeof packInputs>>> {
     const deliveryJobId = req.deliveryJobId ?? ulid()
+    sending.add(req.id)
     Object.assign(req, { deliveryJobId, state: "sending", ...(approvedByUser ? { approved: true } : {}), ...(refuseReason ? { refuseReason } : {}) })
     await this.saveRequest(job.id, req)
     await mutateState((s) => void ((s.deliveries ??= {})[deliveryJobId] = job.id))
@@ -463,6 +596,28 @@ export class Engine {
       Object.assign(req, { state: "failed", detail: (err as Error).message })
       await this.saveRequest(job.id, req)
       throw err
+    } finally {
+      sending.delete(req.id)
+    }
+  }
+
+  /** Material whose sending was cut short (a shutdown, or the relay was unreachable): send it again, under the same id. */
+  private async resendInputs(config: DeviceConfig, relay: DeviceClient): Promise<void> {
+    for (const job of Object.values((await loadState()).jobs)) {
+      // The agent can still use it after its run ended: it is told in the same thread.
+      if (!["submitted", "applying", "applied"].includes(job.phase)) continue
+      for (const req of job.inputRequests ?? []) {
+        if (!["sending", "failed"].includes(req.state) || sending.has(req.id) || Date.now() - req.createdAt > RESUME_WINDOW_MS) continue
+        await this.attempt(req.id, async () => {
+          const reviewed = await reviewInputs(req.inputs, job.repoTop)
+          if (!req.approved && !req.refuseReason && reviewed.some((r) => r.decision === "ask")) {
+            req.state = "awaiting-approval"
+            await this.saveRequest(job.id, req)
+            return this.askApproval(job, req)
+          }
+          await this.sendInputs(config, relay, job, req, reviewed, req.approved ?? false, req.refuseReason)
+        })
+      }
     }
   }
 
@@ -476,13 +631,14 @@ export class Engine {
       inputs = []
     }
     const req: InputRequest = { id: ulid(), requestId: p.requestId, inputs, ...(p.note ? { note: p.note } : {}), state: "sending", createdAt: Date.now() }
+    // Saved first: if anything below fails, the next pass picks it up from here.
+    await this.saveRequest(job.id, req)
     const reviewed = await reviewInputs(inputs, job.repoTop)
     if (reviewed.some((r) => r.decision === "ask")) {
       req.state = "awaiting-approval"
       await this.saveRequest(job.id, req)
       return this.askApproval(job, req)
     }
-    await this.saveRequest(job.id, req)
     const packed = await this.sendInputs(config, relay, job, req, reviewed, false)
     if (!packed.refused.length) {
       await this.opencode.post(job.sessionID, `Handoff \`${short(job.id)}\`: the host agent asked for material; sent ${describePacked(packed)}`, { resume: false, description: NOTICE }).catch(() => false)
@@ -510,8 +666,8 @@ export class Engine {
     const lines: string[] = []
     for (const req of waiting) {
       const reviewed = await reviewInputs(req.inputs, job.repoTop)
-      const packed = await this.sendInputs(config, relay, job, req, reviewed, approve, approve ? undefined : `the user declined${reason ? `: ${reason}` : ""}`)
-      lines.push(describePacked(packed))
+      const packed = await this.sendInputs(config, relay, job, req, reviewed, approve, approve ? undefined : `the user declined${reason ? `: ${reason}` : ""}`).catch(queuedIfOffline)
+      lines.push(packed ? describePacked(packed) : "saved; it's sent as soon as the relay can be reached")
     }
     await updateJob(job.id, { lastStatus: approve ? "approved material sent" : "material declined" })
     return approve ? `Sent to handoff \`${short(job.id)}\`: ${lines.join("; ")}` : `Told the host agent of \`${short(job.id)}\` that you declined.`
@@ -521,7 +677,7 @@ export class Engine {
   private async confirmDelivery(config: DeviceConfig, relay: DeviceClient, deliveryId: string): Promise<void> {
     const parentId = (await loadState()).deliveries?.[deliveryId]
     if (!parentId) return
-    const plain = await open(await relay.downloadResult(deliveryId), config.keys, config.hostPublicKey, sealContext.result(deliveryId))
+    const plain = await open(await relay.downloadResult(deliveryId, { onProgress: () => this.progress() }), config.keys, config.hostPublicKey, sealContext.result(deliveryId))
     const { header } = unpackContainer<InputsReceipt>(plain)
     if (header.kind !== "inputs-receipt" || header.jobId !== deliveryId || header.parentJobId !== parentId) throw new Error(`unexpected receipt for delivery ${deliveryId}`)
     await mutateState((s) => {
@@ -612,7 +768,7 @@ export class Engine {
     const lines = jobs.map((j) => {
       const r = remote.get(j.id)
       const what = (j.instructions || "(continue session)").split("\n")[0]!.slice(0, 50)
-      return `- \`${short(j.id)}\` ${j.phase}${r ? ` / relay: ${r.status}` : ""}: ${what}${j.lastStatus ? `\n  ${j.lastStatus}` : ""}${j.question ? `\n  ❓ waiting for your answer: \`/handoff reply ${short(j.id)} <answer>\`` : ""}${j.inputRequests?.some((r) => r.state === "awaiting-approval") ? `\n  ❓ material waiting for your approval: \`/handoff approve ${short(j.id)}\` or \`/handoff deny ${short(j.id)}\`` : ""}`
+      return `- \`${short(j.id)}\` **${view(j, Date.now()).state}**${r && !["done", "delivered"].includes(r.status) ? ` (relay: ${r.status})` : ""}: ${what}${j.lastStatus ? `\n  ${j.lastStatus}` : ""}${state.retries?.[j.id] ? `\n  ⚠ ${state.retries[j.id]!.message}; trying again ${new Date(state.retries[j.id]!.nextAt).toLocaleTimeString()}` : ""}${j.question ? `\n  ❓ waiting for your answer: \`/handoff reply ${short(j.id)} <answer>\`` : ""}${j.inputRequests?.some((r) => r.state === "awaiting-approval") ? `\n  ❓ material waiting for your approval: \`/handoff approve ${short(j.id)}\` or \`/handoff deny ${short(j.id)}\`` : ""}`
     })
     return `${me}Recent handoffs:\n${lines.join("\n")}`
   }
@@ -626,8 +782,19 @@ export class Engine {
 
   async cancel(ref: string): Promise<string> {
     const job = await this.findJob(ref)
+    if (["applied", "failed", "cancelled"].includes(job.phase)) return `Handoff \`${short(job.id)}\` is already over (${job.lastStatus ?? job.phase}).`
     const { config, relay } = await this.client()
-    await relay.postEvent(job.id, "cancel", await sealJson({ reason: "user" }, config.hostPublicKey, config.keys, sealContext.event("cancel", job.id)))
+    if (job.phase === "packing" || job.phase === "uploading") {
+      // Not with the host yet: stop it here. The relay may have it (or be about to), so it's told too, later if need be.
+      const stopped = await this.changePhase(job.id, ["packing", "uploading"], { phase: "cancelled", cancelUnsent: true, lastStatus: "cancelled before it was sent" })
+      if (stopped) {
+        await rm(requestFile(job.id), { force: true })
+        if (job.snapshotRef) await deleteRef(job.repoTop, job.snapshotRef)
+        this.kick()
+        return `Cancelled \`${short(job.id)}\` before it was sent.`
+      }
+    }
+    await this.sendCancel(config, relay, job.id)
     await updateJob(job.id, { lastStatus: "cancel requested" })
     return `Cancel requested for \`${short(job.id)}\`.`
   }
@@ -639,8 +806,13 @@ export class Engine {
     const answers = buildAnswers(job.question.question, answer)
     const payload: ReplyPayload = { requestId: job.question.requestId, answers }
     await relay.postEvent(job.id, "reply", await sealJson(payload, config.hostPublicKey, config.keys, sealContext.event("reply", job.id)))
-    const { question: _q, ...rest } = job
-    await mutateState((s) => void (s.jobs[job.id] = { ...rest, lastStatus: "answer sent" }))
+    await mutateState((s) => {
+      const j = s.jobs[job.id]
+      if (!j) return
+      // The next question may have arrived meanwhile.
+      if (j.question?.requestId === payload.requestId) delete j.question
+      Object.assign(j, { lastStatus: "answer sent", updatedAt: Date.now() })
+    })
     return `Answer sent to the host for \`${short(job.id)}\`.`
   }
 
@@ -668,6 +840,11 @@ export class Engine {
     this.timer = setTimeout(() => void this.tick(), ms)
   }
 
+  /** Something is moving: a slow transfer is not a stuck one. */
+  private progress(): void {
+    this.pollStartedAt = Date.now()
+  }
+
   private async tick(): Promise<void> {
     let next = ACTIVE_POLL_MS
     try {
@@ -675,7 +852,8 @@ export class Engine {
       if (!active) {
         // Nothing in flight (a submit kicks the loop immediately). Updates from T3 can still arrive.
         const recent = Object.values((await loadState()).jobs).some((j) => j.phase === "applied" && Date.now() - j.createdAt < CONVERSATION_WINDOW_MS)
-        next = recent ? CONVERSATION_POLL_MS : IDLE_POLL_MS
+        const retrying = Object.values((await loadState()).retries ?? {}).some((r) => r.nextAt - Date.now() < IDLE_POLL_MS)
+        next = recent || retrying ? CONVERSATION_POLL_MS : IDLE_POLL_MS
       }
     } catch (err) {
       this.warn(`poll failed: ${(err as Error).message}`)
@@ -694,20 +872,23 @@ export class Engine {
     const pass = ++this.pollPass
     this.polling = true
     this.pollStartedAt = Date.now()
+    let lease: ReturnType<typeof setInterval> | undefined
     try {
       const config = await loadConfig()
       if (!config) return false
-      const state = await loadState()
-      const inFlight = Object.values(state.jobs).filter((j) => ["uploading", "submitted", "applying"].includes(j.phase))
+      const inFlight = async () => Object.values((await loadState()).jobs).some((j) => ["packing", "uploading", "submitted", "applying"].includes(j.phase))
       // Events are checked even with nothing in flight: the host may send an update from T3.
-      if (!(await acquireLease(this.owner, LEASE_MS))) return inFlight.length > 0
+      if (!(await acquireLease(this.owner, LEASE_MS))) return inFlight()
+      // A pass can outlast the lease (a large download); hold on to it so no other process starts on the same jobs.
+      lease = setInterval(() => {
+        if (pass === this.pollPass && Date.now() - this.pollStartedAt < POLL_STUCK_MS) void acquireLease(this.owner, LEASE_MS).catch(() => {})
+      }, ALIVE_EVERY_MS)
 
       const { relay } = await this.client()
-      // Resume uploads interrupted by a shutdown.
-      for (const job of inFlight.filter((j) => j.phase === "uploading")) await this.resumeUpload(job)
+      for (const job of Object.values((await loadState()).jobs).filter((j) => ["packing", "uploading"].includes(j.phase))) await this.resumeSubmit(relay, job.id)
 
       // One request returns new events and this device's open jobs (each extra request costs relay quota).
-      let cursor = state.eventCursor
+      let cursor = (await loadState()).eventCursor
       let open: JobRecord[] = []
       for (;;) {
         const { events, cursor: next, jobs } = await relay.sync(cursor)
@@ -725,55 +906,70 @@ export class Engine {
         if (events.length < 200) break
       }
 
-      // Deliveries interrupted by a shutdown or a relay error: send them again (same delivery id).
-      for (const job of Object.values((await loadState()).jobs).filter((j) => j.phase === "submitted")) {
-        for (const req of (job.inputRequests ?? []).filter((r) => r.state === "sending" || r.state === "failed")) {
-          await this.sendInputs(config, relay, job, req, await reviewInputs(req.inputs, job.repoTop), req.approved ?? false, req.refuseReason).catch((err: unknown) =>
-            this.warn(`resending material for ${job.id} failed: ${(err as Error).message}`),
-          )
-        }
-      }
-
+      await this.sendCancels(config, relay)
+      await this.resendInputs(config, relay)
       await this.reportProblems(config, relay).catch((err: unknown) => this.opencode.log(`handoff: couldn't report problems to the host: ${(err as Error).message}`))
-
-      // Safety net for missed events: reconcile in-flight jobs with their relay status. Jobs missing
-      // from the open list have ended (cancelled, failed or gone); only those need a lookup.
-      const openById = new Map(open.map((j) => [j.id, j]))
-      for (const job of Object.values((await loadState()).jobs).filter((j) => ["submitted", "applying"].includes(j.phase))) {
-        const remote = openById.get(job.id) ?? (await relay.getJob(job.id).catch((e: unknown) => (e instanceof RelayError && e.status === 404 ? null : undefined)))
-        if (remote === null) await updateJob(job.id, { phase: "failed", lastStatus: "job no longer exists on the relay" })
-        else if (remote?.status === "done") await this.deliver(config, relay, job.id)
-        else if (remote?.status === "cancelled") await this.finishCancelled(job)
-        else if (remote?.status === "failed" && remote.errorCode !== "needs_full_bundle") {
-          await updateJob(job.id, { phase: "failed", lastStatus: `failed on the host (${remote.errorCode ?? "see events"})` })
-        }
-      }
-
-      // Same for updates from T3: they aren't in local state until received, so a lost or failed
-      // result event would otherwise strand them on the relay. Pick up any finished, unclaimed one.
-      const { jobs: known, deliveries = {} } = await loadState()
-      for (const remote of open.filter((j) => j.status === "done" && !known[j.id] && !this.unclaimable.has(j.id))) {
-        if (deliveries[remote.id]) {
-          await this.confirmDelivery(config, relay, remote.id).catch((err: unknown) => this.warn(`delivery ${remote.id}: ${(err as Error).message}`))
-          continue
-        }
-        await this.receiveUpdate(config, relay, remote.id).catch((err: unknown) => {
-          if (!(err instanceof RelayError)) this.unclaimable.add(remote.id)
-          this.warn(`update ${remote.id} failed: ${(err as Error).message}`)
-        })
-      }
-      return Object.values((await loadState()).jobs).some((j) => ["uploading", "submitted", "applying"].includes(j.phase))
+      await this.reconcile(relay, open)
+      await this.receiveResults(config, relay, open)
+      return await inFlight()
     } finally {
+      clearInterval(lease)
       if (pass === this.pollPass) this.polling = false
     }
   }
 
-  private async resumeUpload(job: DeviceJob): Promise<void> {
-    // The sealed blob isn't persisted; abandon and resubmit from the saved snapshot ref.
-    await updateJob(job.id, { phase: "failed", lastStatus: "upload interrupted; resubmitted" })
-    await this.submit(job.sessionID, job.instructions, jobOptions(job), job).catch((err) =>
-      this.warn(`resubmit failed: ${(err as Error).message}`),
-    )
+  /**
+   * Safety net for missed events: bring jobs in line with their relay status. Jobs missing from
+   * the open list have ended (cancelled, failed or gone); only those need a lookup.
+   */
+  private async reconcile(relay: DeviceClient, open: JobRecord[]): Promise<void> {
+    const openById = new Map(open.map((j) => [j.id, j]))
+    for (const job of Object.values((await loadState()).jobs).filter((j) => ["submitted", "applying"].includes(j.phase) && !j.report)) {
+      const remote = openById.get(job.id) ?? (await relay.getJob(job.id).catch((e: unknown) => (e instanceof RelayError && e.status === 404 ? null : undefined)))
+      if (remote === null) await updateJob(job.id, { phase: "failed", lastStatus: "job no longer exists on the relay" })
+      else if (remote?.status === "cancelled") await this.finishCancelled(job)
+      else if (remote?.status === "failed" && remote.errorCode === "needs_full_bundle" && job.base) await this.resubmitInFull(job)
+      else if (remote?.status === "failed") await updateJob(job.id, { phase: "failed", lastStatus: `failed on the host (${remote.errorCode ?? "see events"})` })
+      else if (remote && !job.received && ["running", "needs_input", "done"].includes(remote.status)) await updateJob(job.id, { received: true })
+    }
+  }
+
+  /**
+   * Everything finished on the relay, oldest first: results of handoffs, updates from T3 and
+   * receipts for material. The relay's list decides, so nothing depends on having seen an event.
+   */
+  private async receiveResults(config: DeviceConfig, relay: DeviceClient, open: JobRecord[]): Promise<void> {
+    const finished = open.filter((j) => j.status === "done").sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : 1))
+    const onRelay = new Set(finished.map((j) => j.id))
+    // Applied, but the session wasn't told (and the relay may already have been).
+    for (const job of Object.values((await loadState()).jobs)) if (job.report && !onRelay.has(job.id)) await this.attempt(job.id, () => this.finishDelivery(relay, job.id, false))
+    for (const { id } of finished) {
+      if ((await loadState()).deliveries?.[id]) {
+        await this.attempt(id, () => this.confirmDelivery(config, relay, id))
+        continue
+      }
+      await this.attempt(id, () => this.deliver(config, relay, id), (err, count) => this.deliveryTrouble(config, relay, id, err, count))
+    }
+  }
+
+  private async deliveryTrouble(config: DeviceConfig, relay: DeviceClient, id: string, err: Error, count: number): Promise<void> {
+    const job = (await loadState()).jobs[id]
+    if (!job) return
+    if (err instanceof MissingCommitsError) {
+      // Until the replacement arrives there's no point in trying this one often.
+      const later = () => mutateState((s) => void (s.retries?.[id] && (s.retries[id].nextAt = Date.now() + DAY_MS)))
+      if (job.resendAsked || !job.threadId) return void (await later())
+      const { jobs, repos } = await loadState()
+      const mine = Object.values(jobs).filter((j) => j.repoTop === job.repoTop).sort((a, b) => b.createdAt - a.createdAt)
+      const have = await commitsHere(job.repoTop, [repos[job.repoTop]?.knownCommit, ...mine.map((j) => j.snapshot)].filter((c): c is string => !!c))
+      const request: ResendRequest = { type: "resend", threadId: job.threadId, have }
+      await relay.postEvent(id, "reply", await sealJson(request, config.hostPublicKey, config.keys, sealContext.event("reply", id)))
+      await later()
+      await updateJob(id, { resendAsked: true, lastStatus: "the result builds on commits this repository doesn't have; asked the host to send it again" })
+      return
+    }
+    if (count !== TELL_AFTER || (err instanceof RelayError && err.retryable)) return
+    await this.opencode.post(job.sessionID, `The result of handoff \`${short(id)}\` has arrived but can't be applied yet: ${err.message}. It's kept and tried again; \`/handoff status\` shows it.`, { resume: false, description: NOTICE })
   }
 
   private async handleEvent(config: DeviceConfig, relay: DeviceClient, ev: RelayEvent): Promise<void> {
@@ -781,14 +977,10 @@ export class Engine {
     const state = await loadState()
     const job = state.jobs[ev.jobId]
     if (!job) {
+      // Results themselves (and receipts for material) are picked up from the relay's list after the events.
       if (state.deliveries?.[ev.jobId]) {
-        // Material this machine sent to a running handoff: the host's receipt, or why it failed.
-        if (ev.kind === "result") await this.confirmDelivery(config, relay, ev.jobId)
         if (ev.kind === "error") await this.deliveryFailed(ev.jobId, (await openJson<ErrorPayload>(ev.payload, config.keys, config.hostPublicKey, sealContext.event(ev.kind, ev.jobId))).message)
-        return
       }
-      // A result for a job this machine didn't start: an update from a conversation's T3 thread.
-      if (ev.kind === "result") await this.receiveUpdate(config, relay, ev.jobId)
       return
     }
     // Every host event must be sealed by the host key pinned at pairing.
@@ -801,7 +993,7 @@ export class Engine {
           await updateJob(job.id, { remote: { active: p.activity === "busy", note: p.message, since: Date.now() } })
           break
         }
-        await updateJob(job.id, { lastStatus: p.message, ...(p.threadId ? { threadId: p.threadId } : {}) })
+        await updateJob(job.id, { lastStatus: p.message, ...(p.threadId ? { threadId: p.threadId, received: true } : {}) })
         if (p.announce) await this.opencode.post(job.sessionID, `Handoff \`${short(job.id)}\`: ${p.message}`, { resume: false, description: NOTICE }).catch(() => false)
         break
       }
@@ -821,22 +1013,12 @@ export class Engine {
       }
       case "error": {
         const p = await read<ErrorPayload>()
-        if (p.code === "needs_full_bundle" && !job.retryOf) {
-          await updateJob(job.id, { phase: "failed", lastStatus: "Host needed a full bundle; resubmitting" })
-          await mutateState((s) => {
-            const repo = s.repos[job.repoTop]
-            if (repo) repo.knownCommit = null
-          })
-          await this.submit(job.sessionID, job.instructions, jobOptions(job), job)
-          return
-        }
+        if (["failed", "cancelled", "applied"].includes(job.phase)) break
+        if (p.code === "needs_full_bundle" && job.base) return this.resubmitInFull(job)
         await updateJob(job.id, { phase: "failed", lastStatus: p.message })
         await this.postToSession(job, `Handoff \`${short(job.id)}\` failed on the host: ${p.message}`, false)
         break
       }
-      case "result":
-        await this.deliver(config, relay, job.id)
-        break
     }
   }
 
@@ -846,28 +1028,53 @@ export class Engine {
     await this.postToSession(job, `Handoff \`${short(job.id)}\` was cancelled.`, false)
   }
 
-  /** Download, apply, and report a finished job. Idempotent across crashes. */
+  /** The host lacks the commit the handoff was built on: send it again with everything. */
+  private async resubmitInFull(job: DeviceJob): Promise<void> {
+    await mutateState((s) => {
+      const repo = s.repos[job.repoTop]
+      if (repo) repo.knownCommit = null
+    })
+    await updateJob(job.id, { phase: "failed", lastStatus: "the host needed the full history; sent again" })
+    await this.submit(job.sessionID, job.instructions, jobOptions(job), job)
+  }
+
+  /**
+   * Download, apply, and report a finished job. Every step can be repeated after a crash: the
+   * download continues, applying recognizes its own work, and the report waits until it is posted.
+   */
   private async deliver(config: DeviceConfig, relay: DeviceClient, jobId: string): Promise<void> {
-    const job = (await loadState()).jobs[jobId]
-    if (!job || job.phase === "applied") return
-    await updateJob(jobId, { phase: "applying" })
+    const existing = (await loadState()).jobs[jobId]
+    // Applied before; only the report or the acknowledgement is missing.
+    if (existing?.phase === "applied") return this.finishDelivery(relay, jobId, true)
 
     // Fails unless the host sealed this result for this job.
-    const plain = await open(await relay.downloadResult(jobId), config.keys, config.hostPublicKey, sealContext.result(jobId))
+    const store = fileStore(resultFile(jobId))
+    const sealed = await relay.downloadResult(jobId, { store, onProgress: () => this.progress() })
+    const plain = await open(sealed, config.keys, config.hostPublicKey, sealContext.result(jobId)).catch(async (err: unknown) => {
+      // Damaged on the way or on disk: the next attempt downloads it again.
+      await store.clear()
+      throw err
+    })
     const { header: result, payload: bundle } = unpackContainer<ResultManifest>(plain)
-    if (result.jobId !== jobId || result.snapshot !== job.snapshot) throw new Error("result does not match this handoff")
+    if (result.jobId !== jobId) throw new Error("the result is for another handoff")
+    const job = existing ?? (await this.adoptUpdate(jobId, result))
+    if (result.snapshot !== job.snapshot) throw new Error("result does not match this handoff")
+    await updateJob(jobId, { phase: "applying", threadId: result.t3.threadId })
+
     const workDir = join(WORK_DIR, jobId)
     await mkdir(workDir, { recursive: true, mode: 0o700 })
     let outcome: ApplyOutcome
     try {
       outcome = await applyResult({
         cwd: job.repoTop,
+        jobId,
         bundle,
         resultBranch: result.branch,
         resultHead: result.head,
         origBranch: job.branch,
         origHead: job.head,
         snapshot: result.snapshot,
+        ...(result.base && result.origin === "host" ? { base: result.base } : {}),
         workDir,
         mode: job.apply ?? "auto",
       })
@@ -875,32 +1082,66 @@ export class Engine {
       await rm(workDir, { recursive: true, force: true })
     }
 
-    const rounds = await mutateState((s) => {
+    const settings = await loadSettings()
+    await mutateState((s) => {
       const repo = s.repos[job.repoTop]
       if (repo && result.knownCommit) repo.knownCommit = result.knownCommit
-      const j = s.jobs[jobId]
-      if (j) Object.assign(j, { phase: "applied", outcome: result.outcome, resultBranch: result.branch, lastStatus: describeOutcome(outcome, result), updatedAt: Date.now(), remote: undefined })
       s.blockedRounds ??= {}
       if (result.outcome === "blocked") s.blockedRounds[job.sessionID] = (s.blockedRounds[job.sessionID] ?? 0) + 1
       else delete s.blockedRounds[job.sessionID]
-      return s.blockedRounds[job.sessionID] ?? 0
+      const next = { resume: settings.resume, tools: this.opencode.tools ?? false, rounds: s.blockedRounds[job.sessionID] ?? 0, maxRounds: settings.autoFollowUps }
+      const j = s.jobs[jobId]
+      if (!j) return
+      Object.assign(j, {
+        phase: "applied",
+        received: true,
+        outcome: result.outcome,
+        resultBranch: outcome.kind === "no-changes" ? result.branch : outcome.savedAs,
+        lastStatus: describeOutcome(outcome, result),
+        report: { text: resultMessage(job, result, outcome, next, this.opencode.app ?? "opencode"), resume: settings.resume },
+        updatedAt: Date.now(),
+        remote: undefined,
+      })
+      delete j.question
     })
     if (job.snapshotRef) await deleteRef(job.repoTop, job.snapshotRef)
+    await this.dropReplaced(relay, jobId, result.replaces ?? [])
+    await this.finishDelivery(relay, jobId, true)
+  }
 
-    const settings = await loadSettings()
-    const next = { resume: settings.resume, tools: this.opencode.tools ?? false, rounds, maxRounds: settings.autoFollowUps }
-    await this.postToSession(job, resultMessage(job, result, outcome, next, this.opencode.app ?? "opencode"), settings.resume)
-    await relay.ack(jobId).catch((err) => this.warn(`ack failed: ${(err as Error).message}`))
+  /** Tell the session about an applied result, then the relay that it can let go of it. */
+  private async finishDelivery(relay: DeviceClient, jobId: string, ack: boolean): Promise<void> {
+    const job = (await loadState()).jobs[jobId]
+    if (job?.report) {
+      await this.postToSession(job, job.report.text, job.report.resume)
+      await updateJob(jobId, { report: undefined })
+    }
+    await rm(resultFile(jobId), { force: true })
+    if (ack) await relay.ack(jobId)
+  }
+
+  /** Results this machine couldn't use, which have now arrived in another form. */
+  private async dropReplaced(relay: DeviceClient, by: string, ids: string[]): Promise<void> {
+    for (const id of ids) {
+      const { jobs } = await loadState()
+      const old = jobs[id]
+      // Only results that came to this session, and never one that was applied.
+      if (!old || old.sessionID !== jobs[by]?.sessionID || old.phase === "applied") continue
+      await updateJob(id, { phase: "applied", lastStatus: `arrived as \`${short(by)}\`` })
+      await mutateState((s) => void delete s.retries?.[id])
+      await rm(resultFile(id), { force: true })
+      if (old.snapshotRef) await deleteRef(old.repoTop, old.snapshotRef)
+      // If this fails, the relay still lists it as finished and the next pass acknowledges it.
+      await relay.ack(id).catch((err: unknown) => this.warn(`ack failed: ${(err as Error).message}`))
+    }
   }
 
   /**
-   * The conversation continued in T3 (the user replied to the agent there) and the
-   * host sent the result. Apply it like a handoff result, in the session it belongs to.
+   * The conversation continued in T3 (the user replied to the agent there) and the host sent the
+   * result. It is applied like a handoff result, in the session it belongs to.
    */
-  private async receiveUpdate(config: DeviceConfig, relay: DeviceClient, jobId: string): Promise<void> {
-    const plain = await open(await relay.downloadResult(jobId), config.keys, config.hostPublicKey, sealContext.result(jobId))
-    const { header: result } = unpackContainer<ResultManifest>(plain)
-    if (result.jobId !== jobId || result.origin !== "host") throw new Error(`unexpected result for unknown job ${jobId}`)
+  private async adoptUpdate(jobId: string, result: ResultManifest): Promise<DeviceJob> {
+    if (result.origin !== "host") throw new Error(`unexpected result for unknown job ${jobId}`)
     const jobs = Object.values((await loadState()).jobs)
     const parent =
       (result.parentJobId ? jobs.find((j) => j.id === result.parentJobId) : undefined) ??
@@ -908,7 +1149,7 @@ export class Engine {
     if (!parent) throw new Error(`update ${jobId} is for a session this machine doesn't know`)
     const job: DeviceJob = {
       id: jobId,
-      phase: "submitted",
+      phase: "applying",
       origin: "host",
       sessionID: parent.sessionID,
       directory: parent.directory,
@@ -921,10 +1162,12 @@ export class Engine {
       instructions: "",
       ...(parent.apply ? { apply: parent.apply } : {}),
       createdAt: Date.now(),
+      received: true,
+      threadId: result.t3.threadId,
       lastStatus: "update from T3",
     }
     await mutateState((s) => void (s.jobs[jobId] ??= job))
-    await this.deliver(config, relay, jobId)
+    return job
   }
 
   private async postToSession(job: DeviceJob, text: string, resume: boolean): Promise<void> {
@@ -939,10 +1182,17 @@ export class Engine {
 
 // ---------- helpers ----------
 
+/** Material that couldn't be sent because the relay is out of reach stays queued (see resendInputs). */
+function queuedIfOffline(err: unknown): undefined {
+  if (err instanceof RelayError && err.retryable) return undefined
+  throw err
+}
+
 const HELP = `**/handoff**: send this session's work to the host, where T3 Code finishes it and results come back here.
 
 - \`/handoff <instructions>\`: hand off with instructions (empty = continue what we were doing)
-- Name models in plain words: \`/handoff continue with opus, have fable and astra subagents review the plan, then execute with 6.1 sol\`. The first model named outside a subagent phrase leads; the others are used for the steps you name them for. Any model T3 offers on the host works (\`handoff-daemon models\` there lists them).
+- Status shows **sent** while your work is on the relay, then **received** once T3 on the host is working on it.
+- Name models in plain words: \`/handoff continue with opus, have fable and astra subagents review the plan, then execute with 6.1 sol\`. The first model named outside a subagent phrase leads; the others are used for the steps you name them for. A name without a version means the newest one T3 offers; if T3 doesn't have what you named, you're told instead of getting another model.
 - \`/handoff --model <name|provider/model> <instructions>\`: set the lead model explicitly (e.g. \`opus\` or \`claudeAgent/claude-opus-5-5:effort=high\`)
 - \`/handoff --branch ...\`: keep the result on its own branch instead of fast-forwarding yours
 - Follow up by running \`/handoff <message>\` again in the same session: it continues the same T3 thread. Replies you give the agent directly in T3 come back here too.
@@ -1015,7 +1265,7 @@ const jobOptions = (job: DeviceJob): HandoffOptions => ({
   ...(job.apply ? { apply: job.apply } : {}),
 })
 
-/** A full spec is checked here; short names ("opus") are resolved by the host against its allowed models. */
+/** A full spec is checked here; short names ("opus") are resolved by the host against the models T3 has. */
 function checkModelArg(value: string): string {
   return value.includes("/") ? formatModelSpec(parseModelSpec(value)) : value
 }
@@ -1083,7 +1333,7 @@ function describeOutcome(outcome: ApplyOutcome, result: ResultManifest): string 
     case "fast-forwarded":
       return `applied: \`${outcome.branch}\` fast-forwarded (${result.commits.length} commits)`
     case "branch-only":
-      return `saved on branch \`${result.branch}\` (${outcome.reason})`
+      return `saved on branch \`${outcome.savedAs}\` (${outcome.reason})`
     case "no-changes":
       return "finished without code changes"
   }
@@ -1106,11 +1356,11 @@ function resultMessage(job: DeviceJob, result: ResultManifest, outcome: ApplyOut
     case "fast-forwarded":
       applied = (outcome.note ? `${outcome.note} ` : "") + (
         result.origin === "host"
-          ? `Your branch \`${outcome.branch}\` was fast-forwarded to the new commits (also saved as \`${result.branch}\`).`
-          : `Your branch \`${outcome.branch}\` was fast-forwarded to the host's commits (also saved as \`${result.branch}\`). Your uncommitted work from before the handoff is now the first commit ("WIP: uncommitted changes at handoff").`)
+          ? `Your branch \`${outcome.branch}\` was fast-forwarded to the new commits (also saved as \`${outcome.savedAs}\`).`
+          : `Your branch \`${outcome.branch}\` was fast-forwarded to the host's commits (also saved as \`${outcome.savedAs}\`). Your uncommitted work from before the handoff is now the first commit ("WIP: uncommitted changes at handoff").`)
       break
     case "branch-only":
-      applied = `The commits are on local branch \`${result.branch}\`. I did not touch your checkout because ${outcome.reason}. Integrate with \`git merge ${result.branch}\` (or cherry-pick) when ready.`
+      applied = `The commits are on local branch \`${outcome.savedAs}\`. I did not touch your checkout because ${outcome.reason}. Integrate with \`git merge ${outcome.savedAs}\` (or cherry-pick) when ready.`
       break
     case "no-changes":
       applied = "The host made no code changes."

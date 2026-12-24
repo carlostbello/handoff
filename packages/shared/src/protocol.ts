@@ -188,6 +188,18 @@ export interface DeliveryNotice {
   deliveryJobId: string
 }
 
+/**
+ * Device -> host, sent as a "reply" event on a result it can't unpack because it lacks commits
+ * the bundle builds on. The host answers with a new result (`replaces`) built only on `have`.
+ */
+export interface ResendRequest {
+  type: "resend"
+  /** The T3 thread the result came from. */
+  threadId: string
+  /** Commits the device has, newest first. */
+  have: string[]
+}
+
 /** Header of a delivery's request container. Bundles follow in `delivered` order. */
 export interface InputsManifest extends InputBatch {
   v: typeof PROTOCOL_VERSION
@@ -247,6 +259,8 @@ export interface ResultManifest {
   sessionId: string
   /** For "host" updates: the device's earlier job in this conversation. */
   parentJobId?: string
+  /** Job ids of earlier results this one stands in for (sent again because the device couldn't use them). */
+  replaces?: string[]
   /** For "host" updates: the latest message the user sent the agent in T3, if any. */
   request?: string
   /** "blocked": the agent stopped because it lacks something only the client can provide. */
@@ -257,8 +271,10 @@ export interface ResultManifest {
   branch: string
   /** Tip of `branch`, or null if no bundle (no commits). */
   head: string | null
-  /** The commit this result builds on: the request's snapshot, or for updates the last commit delivered. */
+  /** The commit this result builds on: the request's snapshot, or for updates the last commit sent. */
   snapshot: string
+  /** The newest commit the device confirmed having; the bundle needs nothing newer. Absent from older hosts. */
+  base?: string
   commits: Array<{ sha: string; subject: string }>
   diffstat: string
   summary: string
@@ -328,5 +344,8 @@ export interface EventsResponse {
   cursor: number
 }
 
-/** Blob part size. Must be >= 5 MiB (R2 multipart minimum) and well under the 100 MB request cap. */
-export const PART_SIZE = 32 * 1024 * 1024
+/**
+ * Blob part size. Must be >= 5 MiB (R2 multipart minimum) and well under the 100 MB request cap.
+ * Small enough that a slow link finishes a part, so a dropped connection costs one part.
+ */
+export const PART_SIZE = 8 * 1024 * 1024

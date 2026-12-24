@@ -11,10 +11,15 @@ import { promisify } from "node:util"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
 import { loadConfig, readJson, type DaemonConfig } from "./config.js"
+import type { CatalogModel } from "./models.js"
 
 const execFileAsync = promisify(execFile)
 
 export class T3AuthError extends Error {}
+/** T3 Code on this host is too old for handoff. */
+export class T3OutdatedError extends Error {}
+/** T3 answered, and the answer is no (as opposed to T3 being unreachable). */
+export class T3ToolError extends Error {}
 
 /** T3 rejects an expired or revoked token with a 401 or, in newer versions, `invalid_mcp_credential`. */
 export function isT3AuthRejection(err: unknown): boolean {
@@ -130,10 +135,10 @@ export interface T3Project {
   workspaceRoot: string | null
 }
 
-/** Thread and run statuses that mean work is still in progress. */
 /** The longest timeoutMs t3_thread_wait accepts; above it T3 answers invalid_request. */
 export const T3_WAIT_MAX_MS = 45_000
 
+/** Thread and run statuses that mean work is still in progress. */
 export const ACTIVE_STATUSES = ["preparing", "queued", "starting", "running", "waiting"]
 
 export interface T3Thread {
@@ -164,6 +169,8 @@ export interface T3WaitResult {
   runId: string | null
   status: string
   timedOut: boolean
+  /** Once everything has settled: the run whose reply is the thread's answer. */
+  resultRun?: { runId: string; status: string }
 }
 
 export class T3 {
@@ -224,7 +231,7 @@ export class T3 {
     }
     const content = (result.content ?? []) as Array<{ type: string; text?: string }>
     const text = content.filter((c) => c.type === "text").map((c) => c.text ?? "").join("")
-    if (result.isError) throw new Error(`${name} failed: ${text}`)
+    if (result.isError) throw new T3ToolError(`${name} failed: ${text}`)
     if (result.structuredContent) return result.structuredContent as T
     try {
       return JSON.parse(text) as T
@@ -266,9 +273,15 @@ export class T3 {
     return { id, title, workspaceRoot: root }
   }
 
-  async findThreadByTitle(projectId: string, titleContains: string): Promise<T3Thread | undefined> {
-    const res = await this.call<{ threads: T3Thread[] }>("t3_thread_list", { projectId, titleContains, limit: 5 })
-    return res.threads?.[0]
+  /**
+   * The thread an earlier launch with this request id created, if any. T3 knows it by the id for as
+   * long as this login lasts; after a new login, the title (which holds the job id) still finds it.
+   */
+  async findLaunch(projectId: string, clientRequestId: string, title: string): Promise<string | undefined> {
+    const known = await this.call<{ threads: T3Thread[] }>("t3_thread_list", { projectId, clientRequestId, limit: 1 })
+    if (known.threads?.[0]) return known.threads[0].threadId
+    const titled = await this.call<{ threads: T3Thread[] }>("t3_thread_list", { projectId, titleContains: title, limit: 5 })
+    return titled.threads?.find((t) => t.title === title)?.threadId
   }
 
   async launch(args: Record<string, unknown>): Promise<string> {
@@ -278,11 +291,7 @@ export class T3 {
     return id
   }
 
-  /**
-   * Delegated subagents (at any depth) of a thread that are still working. A
-   * lead agent that delegates asynchronously ends its run while they work, and
-   * T3 starts a new run when each one reports back.
-   */
+  /** Delegated subagents (at any depth) of a thread that are still working, to show what it waits on. */
   async activeSubagents(projectId: string, threadId: string): Promise<Array<{ threadId: string; title: string; status: string }>> {
     const all: Array<{ threadId: string; title: string; status: string; parentThreadId: string | null }> = []
     let cursor: number | null = null
@@ -310,11 +319,19 @@ export class T3 {
   }
 
   /**
-   * Block until the thread's run settles or `timeoutMs` passes. T3 rejects waits longer than
-   * T3_WAIT_MAX_MS, so longer requests are shortened; callers poll again on `timedOut`.
+   * Wait until the thread has its answer: the run ended, and so did the subagents and background
+   * tasks it started and any turn their reports begin. `resultRun` is set once that's so. T3 rejects
+   * waits longer than T3_WAIT_MAX_MS, so callers poll again on `timedOut`.
    */
-  async wait(threadId: string, timeoutMs: number): Promise<T3WaitResult> {
-    return this.call("t3_thread_wait", { threadId, timeoutMs: Math.max(1, Math.min(Math.floor(timeoutMs), T3_WAIT_MAX_MS)) })
+  async wait(threadId: string, timeoutMs: number, runId?: string): Promise<T3WaitResult> {
+    const res = await this.call<T3WaitResult>("t3_thread_wait", {
+      threadId,
+      ...(runId ? { runId } : {}),
+      timeoutMs: Math.max(1, Math.min(Math.floor(timeoutMs), T3_WAIT_MAX_MS)),
+      untilDelegatedWorkSettled: true,
+    })
+    if (!res.timedOut && res.runId && !res.resultRun) throw new T3OutdatedError("this T3 Code version can't say when delegated work has settled; update T3 Code on the host")
+    return res
   }
 
   async thread(threadId: string): Promise<T3Thread> {
@@ -322,22 +339,6 @@ export class T3 {
     return res.thread
   }
 
-  /**
-   * Status of the last run that actually started. A wake-up queued while the lead
-   * was still busy (e.g. a subagent's completion notice) can be cancelled before
-   * it starts; that says nothing about how the work went.
-   */
-  async finalRunStatus(threadId: string): Promise<string> {
-    const res = await this.call<{ thread: T3Thread; recentRuns?: Array<{ status: string; startedAt: string | null }> }>("t3_thread_read", {
-      threadId,
-      limit: 1,
-      maxCharsPerItem: 1,
-      runLimit: 10,
-    })
-    return res.recentRuns?.find((r) => r.startedAt)?.status ?? res.thread.status
-  }
-
-  /** Final assistant message of the latest run, fully reassembled. */
   /** The newest user message in a thread (e.g. what the user typed in T3), shortened. */
   async lastUserMessage(threadId: string, maxChars = 2000): Promise<string> {
     let after: number | null = null
@@ -357,6 +358,7 @@ export class T3 {
     return (last?.text ?? "").trim()
   }
 
+  /** The thread's latest assistant message, fully reassembled. */
   async finalAssistantText(threadId: string): Promise<string> {
     let after: number | null = null
     let last: T3Item | undefined
@@ -425,10 +427,17 @@ export class T3 {
     await this.pendingRequest("respond", { threadId, requestId, answers })
   }
 
-  /** Every model T3 currently offers, as provider instance + model id. */
-  async catalog(): Promise<Array<{ instanceId: string; model: string }>> {
-    const { providers } = await this.call<{ providers: Array<{ providerInstanceId: string; models?: Array<{ id: string }> }> }>("orchestrator_capabilities", {})
-    return providers.flatMap((p) => (p.models ?? []).map((m) => ({ instanceId: p.providerInstanceId, model: m.id })))
+  /**
+   * The models T3 offers, from enabled providers. Without `search` T3 lists the current ones;
+   * older versions are only found by searching.
+   */
+  async catalog(search?: string): Promise<CatalogModel[]> {
+    const { providers } = await this.call<{
+      providers: Array<{ providerInstanceId: string; driverKind?: string; canRunChildTask?: boolean; models?: Array<{ id: string }> }>
+    }>("orchestrator_capabilities", search ? { search } : {})
+    return providers
+      .filter((p) => p.canRunChildTask !== false)
+      .flatMap((p) => (p.models ?? []).map((m) => ({ instanceId: p.providerInstanceId, model: m.id, ...(p.driverKind ? { driver: p.driverKind } : {}) })))
   }
 
   /** Switch a thread's model for its next run. */
@@ -436,9 +445,18 @@ export class T3 {
     await this.call("t3_thread_configure", { threadId, modelSelection })
   }
 
-  /** Send a message to a thread: starts it if idle, otherwise queues behind the current turn. */
-  async send(threadId: string, message: string, clientRequestId: string): Promise<void> {
-    await this.call("t3_thread_send", { threadId, message, mode: "auto", clientRequestId })
+  /**
+   * Send a message to a thread: starts it if idle, otherwise joins the current turn. Returns the run
+   * that will answer it. Repeating a send with the same id does nothing, so retries are safe.
+   */
+  async send(threadId: string, message: string, clientRequestId: string): Promise<string | undefined> {
+    try {
+      return (await this.call<{ runId?: string }>("t3_thread_send", { threadId, message, mode: "auto", clientRequestId })).runId
+    } catch (err) {
+      // An earlier attempt arrived (and the text was rebuilt slightly differently since).
+      if (/already used for a different message/.test(String(err))) return undefined
+      throw err
+    }
   }
 
   async interrupt(threadId: string, reason: string, clientRequestId: string): Promise<void> {

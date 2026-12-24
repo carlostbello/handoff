@@ -28,13 +28,10 @@ function fakeT3(timeouts: number) {
       if (timeoutMs > 45_000) throw new Error(`invalid_request: timeoutMs (${timeoutMs}) exceeds the 45000 ms maximum for t3_thread_wait`)
       waits.push(timeoutMs)
       if (waits.length <= timeouts) return { threadId, runId: "r1", status: "running", timedOut: true }
-      return { threadId, runId: "r1", status: "completed", timedOut: false }
+      return { threadId, runId: "r1", status: "completed", timedOut: false, resultRun: { runId: "r1", status: "completed" } }
     },
     async activeSubagents() {
       return []
-    },
-    async finalRunStatus() {
-      return "completed"
     },
     async pendingRequests() {
       return [] as string[]
@@ -58,8 +55,8 @@ function runnerWith(t3: ReturnType<typeof fakeT3>, jobTimeoutMinutes = 5) {
     },
     t3 as never,
   )
-  runner.settleMs = 10
-  const job = { id: `job-${Math.random().toString(36).slice(2)}`, threadId: "th", projectId: "p", startedAt: Date.now(), phase: "launched" }
+  runner.pollMs = 10
+  const job = { id: `job-${Math.random().toString(36).slice(2)}`, threadId: "th", projectId: "p", startedAt: Date.now(), phase: "launched", resultRun: undefined as unknown }
   const waitForThread = (runner as unknown as { waitForThread(job: unknown): Promise<void> }).waitForThread.bind(runner)
   return { job, run: () => waitForThread(job) }
 }
@@ -82,5 +79,6 @@ describe("waiting for the T3 thread", () => {
     await run()
     expect(t3.interrupts).toEqual(["th"])
     expect(job.phase).toBe("collecting")
+    expect(job.resultRun).toEqual({ runId: "r1", status: "timed_out" }) // so it isn't reported as a success
   })
 })

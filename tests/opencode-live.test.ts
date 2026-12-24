@@ -138,7 +138,7 @@ describe.skipIf(!url || !bin)("agent-driven handoff from a real opencode", () =>
     }
     expect(launches.length).toBe(1)
     expect(await transcript()).toMatch(/"handoff"/)
-    expect(launches[0]!.message).toMatch(/Inputs from the user's machine/)
+    expect(launches[0]!.message).toMatch(/Also from the user's machine/)
     const job = readdirSync(jobsDir).find((j) => existsSync(join(jobsDir, j, "inputs", "receipts.json")))!
     const receipts = JSON.parse(readFileSync(join(jobsDir, job, "inputs", "receipts.json"), "utf8"))
     expect(receipts[0]).toMatchObject({ name: "widget", approvedBy: "policy", skipped: ["widget/.env"] })

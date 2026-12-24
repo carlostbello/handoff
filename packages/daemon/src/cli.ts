@@ -4,13 +4,11 @@ import { join, resolve } from "node:path"
 import { execFile } from "node:child_process"
 import { promisify } from "node:util"
 import { createInterface } from "node:readline/promises"
-import { HostClient, fingerprint, formatModelSpec, generateKeyPair, parseModelSpec, type ModelSelection } from "@handoff/shared"
-import { modelTable, sayNames } from "./models.js"
+import { HostClient, fingerprint, formatModelSpec, generateKeyPair } from "@handoff/shared"
+import { describeDefault, describeResolution, modelNames, resolveModels, searchTerms, type CatalogModel } from "./models.js"
 import { CONFIG_PATH, STATE_PATH, defaultConfig, loadConfig, loadDevices, readJson, saveConfig, saveDevices, type DaemonConfig } from "./config.js"
 import { Runner } from "./runner.js"
-import { SETTINGS, applySetting, describeSettings, editList, isSettingKey, setAlias } from "./settings.js"
-
-const sameModel = (a: ModelSelection, b: ModelSelection) => a.instanceId === b.instanceId && a.model === b.model
+import { SETTINGS, applySetting, describeSettings, isSettingKey, setAlias } from "./settings.js"
 import { T3, login } from "./t3.js"
 
 const run = promisify(execFile)
@@ -30,24 +28,24 @@ function relay(config: DaemonConfig): HostClient {
 const HELP = `handoff-daemon: runs handoffs from opencode as T3 Code threads on this machine
 
   init --relay <url> --host-token <token>   Create config + encryption keys, register with the relay
-       [--model <spec>]
+       [--model <name|spec>]
   login                                     Connect to T3 Code (browser approval; choose "Full access")
   pair                                      Pair a client (one-time code + fingerprint check)
   devices                                   List paired clients
   revoke <deviceId>                         Revoke a client
   config                                    Show all settings
   config set <key> <value>                  Change a setting (applies to new handoffs; no restart needed)
-  config add|remove <key> <spec...>         Edit a model list (leadModels, subagentModels)
-  config set alias.<name> <spec>            Add a model nickname (config unset alias.<name> removes it)
+  config set model <name>                   Default lead model: "opus" always means the newest one T3 offers
+  config set alias.<name> <name|spec>       Add a model nickname (config unset alias.<name> removes it)
   config unset <key>                        Reset a setting to its default
-  models                                    List the providers, models, and options T3 offers
+  models                                    List the models T3 offers and the names they answer to
   status                                    Show config, T3 connection, and local jobs
   run                                       Run in the foreground
   install                                   Install + start a LaunchAgent (macOS: starts at login, restarts on crash)
   uninstall                                 Remove the LaunchAgent
 
-Model specs look like <provider>/<model>[:option=value,...], e.g.
-  claudeAgent/claude-opus-5-5   codex/gpt-6-sol:reasoningEffort=high
+Models are names (opus, 6.1 sol) or pinned specs, <provider>/<model>; both take [:option=value,...], e.g.
+  opus   sol:reasoningEffort=high   claudeAgent/claude-opus-5-5
 `
 
 async function main(): Promise<void> {
@@ -116,14 +114,14 @@ async function main(): Promise<void> {
         console.log(`${CONFIG_PATH}\n\n${describeSettings(config)}`)
         break
       }
-      if (!["set", "unset", "get", "add", "remove"].includes(action) || !key) {
-        throw new Error("usage: handoff-daemon config [get <key> | set <key> <value> | add|remove <key> <spec...> | unset <key>]")
+      if (!["set", "unset", "get"].includes(action) || !key) {
+        throw new Error("usage: handoff-daemon config [get <key> | set <key> <value> | unset <key>]")
       }
       if (key.startsWith("alias.") && (action === "set" || action === "unset")) {
         const name = key.slice(6)
-        if (action === "set" && !rest.length) throw new Error(`usage: handoff-daemon config set alias.${name} <provider>/<model>`)
+        if (action === "set" && !rest.length) throw new Error(`usage: handoff-daemon config set alias.${name} <name|provider/model>`)
         config = setAlias(config, name, action === "set" ? rest.join(" ") : undefined)
-        if (action === "set") await warnIfUnknownModel(config, [parseModelSpec(config.aliases[name]!)])
+        if (action === "set") await showMeaning(config, config.aliases[name]!)
         await saveConfig(config)
         console.log(action === "set" ? `alias ${name} → ${config.aliases[name]}` : `removed alias ${name}`)
         break
@@ -134,12 +132,8 @@ async function main(): Promise<void> {
         break
       }
       if (action !== "unset" && !rest.length) throw new Error(`usage: handoff-daemon config ${action} ${key} <value>`)
-      config =
-        action === "add" || action === "remove"
-          ? editList(config, key, action, rest.join(" "))
-          : await applySetting(config, key, action === "set" ? rest.join(" ") : undefined)
-      if (key === "model") await warnIfUnknownModel(config, config.model ? [config.model] : [])
-      if (key === "leadModels" || key === "subagentModels") await warnIfUnknownModel(config, config[key])
+      config = await applySetting(config, key, action === "set" ? rest.join(" ") : undefined)
+      if (key === "model" && config.model) await showMeaning(config, describeDefault(config.model))
       await saveConfig(config)
       console.log(`${key} = ${SETTINGS[key].format(config[key])}`)
       break
@@ -151,29 +145,18 @@ async function main(): Promise<void> {
         if (!provider.models.length) continue
         console.log(`${provider.displayName ?? provider.providerInstanceId}`)
         for (const m of provider.models) {
-          const opts = (m.options ?? []).map((o) => `${o.id}=${(o.options ?? []).map((v) => v.id).join("|") || o.type}`).join("  ")
+          const opts = (m.options ?? []).map((o) => `${o.id}=${(o.values ?? []).join("|")}`).join("  ")
           console.log(`  ${provider.providerInstanceId}/${m.id}${opts ? `   options: ${opts}` : ""}`)
         }
       }
-      const catalog = providers.flatMap((p) => p.models.map((m) => ({ instanceId: p.providerInstanceId, model: m.id })))
-      const { all, table } = modelTable(config, catalog)
-      const roles = (s: ModelSelection) =>
-        config.allModels !== false
-          ? config.model && sameModel(config.model, s) ? "default lead" : "lead, subagent"
-          : [
-          config.model && sameModel(config.model, s) ? "default lead" : "",
-          config.leadModels.some((l) => sameModel(l, s)) ? "lead" : "",
-          config.subagentModels.some((l) => sameModel(l, s)) ? "subagent" : "",
-        ].filter(Boolean).join(", ")
-      console.log(
-        config.allModels === false
-          ? `\nAllowed in handoffs: only the listed models (config set allModels true allows all):`
-          : `\nAllowed in handoffs: every model above. Listed models come first for shared names:`,
-      )
-      if (!all.length) console.log("  (none; handoffs use T3's project default)")
-      for (const s of all) {
-        console.log(`  ${formatModelSpec(s).padEnd(44)} ${roles(s).padEnd(26)} say: ${sayNames(table, s).map((a) => `"${a}"`).join(", ")}`)
+      const catalog = toCatalog(providers)
+      const names = [...modelNames(catalog, config.aliases)]
+      console.log(`\nSay any of these in a handoff. A bare name means the newest version; older ones work by version, e.g. "opus 4.8".`)
+      for (const m of catalog) {
+        const say = names.filter(([, s]) => s.instanceId === m.instanceId && s.model === m.model).map(([n]) => n).sort((a, b) => a.length - b.length).slice(0, 2)
+        console.log(`  ${formatModelSpec(m).padEnd(44)} ${say.map((a) => `"${a}"`).join(", ")}`)
       }
+      console.log(`\nDefault: ${describeDefault(config.model)}. ${describeResolution(resolveModels(config, "", undefined, catalog))}`)
       break
     }
     case "status": {
@@ -288,7 +271,9 @@ async function pair(config: DaemonConfig): Promise<void> {
 interface CatalogProvider {
   providerInstanceId: string
   displayName?: string
-  models: Array<{ id: string; options?: Array<{ id: string; type?: string; options?: Array<{ id: string }> }> }>
+  driverKind?: string
+  canRunChildTask?: boolean
+  models: Array<{ id: string; options?: Array<{ id: string; values?: unknown[] }> }>
 }
 
 async function t3Catalog(config: DaemonConfig): Promise<CatalogProvider[]> {
@@ -300,32 +285,23 @@ async function t3Catalog(config: DaemonConfig): Promise<CatalogProvider[]> {
   }
 }
 
-/** Settings are saved even if T3 is unreachable; this only warns about typos. */
-async function warnIfUnknownModel(config: DaemonConfig, selections: ModelSelection[]): Promise<void> {
-  if (!selections.length) return
-  let providers: CatalogProvider[]
-  try {
-    providers = await t3Catalog(config)
-  } catch (err) {
-    console.warn(`(Couldn't check the model against T3: ${(err as Error).message})`)
-    return
-  }
-  for (const selection of selections) warnModel(providers, selection)
+function toCatalog(providers: CatalogProvider[]): CatalogModel[] {
+  return providers
+    .filter((p) => p.canRunChildTask !== false)
+    .flatMap((p) => p.models.map((m) => ({ instanceId: p.providerInstanceId, model: m.id, ...(p.driverKind ? { driver: p.driverKind } : {}) })))
 }
 
-function warnModel(providers: CatalogProvider[], selection: ModelSelection): void {
-  const provider = providers.find((p) => p.providerInstanceId === selection.instanceId)
-  const model = provider?.models.find((m) => m.id === selection.model)
-  if (!provider) console.warn(`Warning: T3 has no provider "${selection.instanceId}". Run handoff-daemon models.`)
-  else if (!model) console.warn(`Warning: provider "${selection.instanceId}" has no model "${selection.model}". Run handoff-daemon models.`)
-  else {
-    for (const [id, value] of Object.entries(selection.options ?? {})) {
-      const option = model.options?.find((o) => o.id === id)
-      if (!option) console.warn(`Warning: ${selection.model} has no option "${id}".`)
-      else if (option.options?.length && !option.options.some((v) => v.id === String(value))) {
-        console.warn(`Warning: ${id} should be one of ${option.options.map((v) => v.id).join(", ")}.`)
-      }
-    }
+/** Say what a model name means right now. The setting is saved even if T3 is unreachable or doesn't have it. */
+async function showMeaning(config: DaemonConfig, choice: string): Promise<void> {
+  const t3 = new T3(config)
+  try {
+    const catalog = await t3.catalog()
+    for (const term of searchTerms(config, "", choice, catalog)) catalog.push(...(await t3.catalog(term)))
+    console.log(`"${choice}" is ${formatModelSpec(resolveModels(config, "", choice, catalog).lead!)} right now.`)
+  } catch (err) {
+    console.warn(`Warning: ${(err as Error).message}`)
+  } finally {
+    await t3.close()
   }
 }
 

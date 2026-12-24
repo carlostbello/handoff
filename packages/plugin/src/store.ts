@@ -2,10 +2,10 @@
 // opencode location/plugin instance on this machine shares one view, and state
 // survives reinstalling the plugin.
 
-import { mkdir, readFile, rename, writeFile, rm, open as openFile } from "node:fs/promises"
+import { appendFile, mkdir, readFile, rename, stat, writeFile, rm, open as openFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
-import type { HandoffBrief, InputSpec, KeyPair, RefusedInput } from "@handoff/shared"
+import type { DownloadStore, HandoffBrief, InputSpec, KeyPair, RefusedInput } from "@handoff/shared"
 
 const BASE_CONFIG_DIR = process.env.HANDOFF_CONFIG_DIR ?? join(homedir(), ".config", "handoff")
 const BASE_STATE_DIR = process.env.HANDOFF_STATE_DIR ?? join(homedir(), ".local", "state", "handoff")
@@ -93,6 +93,16 @@ export interface DeviceJob {
   /** After delivery: the host reported the T3 thread working again, or stopping. */
   remote?: { active: boolean; note: string; since: number }
   threadId?: string
+  /** The host has it and T3 is working on it (until then it is only on the relay). */
+  received?: boolean
+  /** While packing or uploading: when the process doing it last said so. */
+  aliveAt?: number
+  /** Cancelled here, but the relay doesn't know yet. */
+  cancelUnsent?: boolean
+  /** The host was asked to send this result again, built on commits this repository has. */
+  resendAsked?: boolean
+  /** The result is applied; this message about it still has to reach the session. */
+  report?: { text: string; resume: boolean }
   resultBranch?: string
   /** Set when this job replaced one that failed with needs_full_bundle. */
   retryOf?: string
@@ -133,6 +143,8 @@ export interface DeviceState {
   repos: Record<string, { id: string; knownCommit: string | null }>
   /** Delivery jobs (inputs sent to a running handoff) -> the handoff they belong to. */
   deliveries?: Record<string, string>
+  /** Things that failed here and are tried again later, by relay job or input request id. */
+  retries?: Record<string, { count: number; nextAt: number; message: string }>
   /** Per session: blocked results in a row, which bounds automatic follow-ups. */
   blockedRounds?: Record<string, number>
 }
@@ -213,4 +225,28 @@ export async function acquireLease(owner: string, ttlMs: number): Promise<boolea
 export async function releaseLease(owner: string): Promise<void> {
   const current = await readJson<{ owner: string }>(LOCK)
   if (current?.owner === owner) await rm(LOCK, { force: true })
+}
+
+// ---------- files in transit ----------
+
+/** The sealed request, kept until the relay has all of it, so an interrupted upload can resume. */
+export const requestFile = (jobId: string) => join(WORK_DIR, `${jobId}.request`)
+/** A sealed result, as far as it has been downloaded. */
+export const resultFile = (jobId: string) => join(WORK_DIR, `${jobId}.result`)
+
+export async function saveTransit(path: string, bytes: Uint8Array): Promise<void> {
+  await mkdir(WORK_DIR, { recursive: true, mode: 0o700 })
+  await writeFile(path, bytes, { mode: 0o600 })
+}
+
+export function fileStore(path: string): DownloadStore {
+  return {
+    size: () => stat(path).then((s) => s.size, () => 0),
+    async append(bytes) {
+      await mkdir(dirname(path), { recursive: true, mode: 0o700 })
+      await appendFile(path, bytes, { mode: 0o600 })
+    },
+    read: async () => new Uint8Array(await readFile(path)),
+    clear: () => rm(path, { force: true }),
+  }
 }

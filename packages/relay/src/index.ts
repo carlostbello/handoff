@@ -44,7 +44,16 @@ async function uploadPart(
     await hub.recordUploadId(jobId, kind, upload.uploadId)
   }
   const stream = request.body.pipeThrough(new FixedLengthStream(length))
-  const part = await upload.uploadPart(partNumber, stream)
+  let part: R2UploadedPart
+  try {
+    part = await upload.uploadPart(partNumber, stream)
+  } catch (err) {
+    // R2 no longer knows this upload: it expired, or completed without the job hearing of it. Begin another.
+    if (!uploadId || !/multipart upload does not exist|NoSuchUpload|10024/i.test(String(err))) throw err
+    await hub.recordUploadId(jobId, kind, null)
+    if (partNumber === 1) throw new HttpError(503, "the earlier upload is gone; send the part again")
+    throw new HttpError(409, "the earlier upload is gone; start over from the first part", "upload_restart")
+  }
   return json({ partNumber: part.partNumber, etag: part.etag })
 }
 
@@ -57,21 +66,45 @@ async function completeUpload(
   request: Request,
 ): Promise<Response> {
   const { parts, size } = await body<CompleteUploadRequest>(request)
-  const { uploadId, allowed } = await hub.uploadIdFor(principal, jobId, kind)
+  const { uploadId, allowed, completed } = await hub.uploadIdFor(principal, jobId, kind)
+  // The answer to an earlier, successful call got lost: say the same again.
+  if (completed === size) return json(await hub.getJob(principal, jobId))
   if (!allowed || !uploadId) throw new HttpError(409, "no upload in progress")
-  const upload = env.BLOBS.resumeMultipartUpload(blobKey(jobId, kind), uploadId)
+  const key = blobKey(jobId, kind)
+  const upload = env.BLOBS.resumeMultipartUpload(key, uploadId)
   const sorted = [...parts].sort((a, b) => a.partNumber - b.partNumber)
-  const object = await upload.complete(sorted)
+  let object: R2Object
+  try {
+    object = await upload.complete(sorted)
+  } catch (err) {
+    // R2 may have completed it before the job was updated; then the blob is there in full.
+    const stored = await env.BLOBS.head(key)
+    if (stored?.size !== size) throw err
+    object = stored
+  }
   if (object.size !== size) throw new HttpError(400, `size mismatch: stored ${object.size}, expected ${size}`)
   return json(await hub.completeUpload(principal, jobId, kind, size))
 }
 
-async function download(env: Env, jobId: string, kind: "request" | "result"): Promise<Response> {
-  const object = await env.BLOBS.get(blobKey(jobId, kind))
+/** Sends the blob, or the rest of it from `Range: bytes=<n>-`, so a dropped download can continue. */
+async function download(env: Env, jobId: string, kind: "request" | "result", request: Request): Promise<Response> {
+  const key = blobKey(jobId, kind)
+  const from = Number(request.headers.get("range")?.match(/^bytes=(\d+)-$/)?.[1] ?? 0)
+  const headers = { "content-type": "application/octet-stream", "accept-ranges": "bytes", "cache-control": "no-store, no-transform" }
+  if (from > 0) {
+    const size = (await env.BLOBS.head(key))?.size
+    if (size === undefined) throw new HttpError(404, `${kind} blob not found`)
+    if (from > size) return new Response(null, { status: 416, headers: { "content-range": `bytes */${size}` } })
+    const rest = { ...headers, "content-range": `bytes ${from}-${size - 1}/${size}`, "content-length": String(size - from) }
+    // Everything had arrived already; R2 has no empty ranges.
+    if (from === size) return new Response(new Uint8Array(), { status: 206, headers: { ...rest, "content-range": `bytes */${size}` } })
+    const object = await env.BLOBS.get(key, { range: { offset: from } })
+    if (!object) throw new HttpError(404, `${kind} blob not found`)
+    return new Response(object.body, { status: 206, headers: rest })
+  }
+  const object = await env.BLOBS.get(key)
   if (!object) throw new HttpError(404, `${kind} blob not found`)
-  return new Response(object.body, {
-    headers: { "content-type": "application/octet-stream", "content-length": String(object.size) },
-  })
+  return new Response(object.body, { headers: { ...headers, "content-length": String(object.size) } })
 }
 
 async function route(request: Request, env: Env): Promise<Response> {
@@ -126,7 +159,7 @@ async function route(request: Request, env: Env): Promise<Response> {
     if ((m = path.match(/^\/v1\/jobs\/([^/]+)\/result$/)) && method === "GET") {
       const job = await hub.getJob(principal, m[1]!)
       if (job.status !== "done" && job.status !== "delivered") throw new HttpError(409, `job is ${job.status}`)
-      return download(env, m[1]!, "result")
+      return download(env, m[1]!, "result", request)
     }
     if ((m = path.match(/^\/v1\/jobs\/([^/]+)\/ack$/)) && method === "POST") {
       const keys = await hub.ack(deviceId, m[1]!)
@@ -172,7 +205,7 @@ async function route(request: Request, env: Env): Promise<Response> {
     return json({ jobs: await hub.listJobs(principal, status) })
   }
   if ((m = path.match(/^\/v1\/host\/jobs\/([^/]+)\/claim$/)) && method === "POST") return json(await hub.claim(m[1]!))
-  if ((m = path.match(/^\/v1\/host\/jobs\/([^/]+)\/request$/)) && method === "GET") return download(env, m[1]!, "request")
+  if ((m = path.match(/^\/v1\/host\/jobs\/([^/]+)\/request$/)) && method === "GET") return download(env, m[1]!, "request", request)
   if ((m = path.match(/^\/v1\/host\/jobs\/([^/]+)\/status$/)) && method === "POST") {
     const { status, errorCode } = await body<{ status: JobStatus; errorCode?: string }>(request)
     return json(await hub.setStatus(m[1]!, status, errorCode))

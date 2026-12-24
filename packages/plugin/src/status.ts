@@ -10,7 +10,7 @@ export interface JobView {
   short: string
   sessionID: string
   title: string
-  /** One or two words: "running", "needs answer", "done"... */
+  /** One or two words: "sent" (on the relay), "received" (T3 has it), "needs answer", "done"... */
   state: string
   tone: Tone
   /** Latest detail from the host, if any. */
@@ -53,7 +53,7 @@ export function view(job: DeviceJob, now: number): JobView {
     case "uploading":
       return running("uploading")
     case "submitted":
-      return running("running")
+      return running(job.received ? "received" : "sent")
     case "applying":
       return running("applying")
     case "applied":

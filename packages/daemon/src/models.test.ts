@@ -1,94 +1,91 @@
 import { describe, expect, it } from "vitest"
 import { parseModelSpec } from "@handoff/shared"
-import { deriveAliases, describeResolution, displayAliases, resolveModels, type ModelPolicy } from "./models.js"
+import { compareVersions, deriveAliases, describeResolution, resolveModels, searchTerms, type CatalogModel, type ModelPolicy } from "./models.js"
 
 const m = parseModelSpec
-const policy: ModelPolicy = {
-  model: m("claudeAgent/claude-sonnet-5-5"),
-  leadModels: [m("claudeAgent/claude-opus-5-5"), m("codex/gpt-6.1-sol")],
-  subagentModels: [m("claudeAgent/claude-fable-5-1"), m("codex/gpt-6-astra:reasoningEffort=high"), m("codex/gpt-6.1-sol"), m("codex/gpt-6-sol")],
-  aliases: {},
-}
+const offered = (...specs: string[]): CatalogModel[] => specs.map((s) => ({ instanceId: m(s).instanceId, model: m(s).model, driver: m(s).instanceId }))
+const catalog = offered(
+  "antigravity/claude-opus-5-6",
+  "claudeAgent/claude-opus-5-5",
+  "claudeAgent/claude-opus-5-6",
+  "claudeAgent/claude-fable-5-2",
+  "codex/gpt-6-astra",
+  "codex/gpt-6-sol",
+  "codex/gpt-6.1-sol",
+  "codex/gpt-6-luna",
+  "grok/grok-build",
+  "kiro/default",
+  "antigravity/gemini-3.8-flash",
+)
+const policy: ModelPolicy = { model: "opus", aliases: {} }
+const resolve = (text: string, flag?: string, p = policy, c = catalog) => resolveModels(p, text, flag, c)
 
-describe("model mentions", () => {
-  it("derives short aliases", () => {
+describe("model names", () => {
+  it("derives the names a model answers to", () => {
     expect(deriveAliases(m("claudeAgent/claude-opus-5-5"))).toEqual(expect.arrayContaining(["opus", "opus 5.5", "claude opus 5.5"]))
-    expect(deriveAliases(m("codex/gpt-6.1-sol"))).toEqual(expect.arrayContaining(["sol", "6.1 sol", "gpt 6.1 sol", "gpt-6.1-sol".replace(/-/g, " ")]))
+    expect(deriveAliases(m("codex/gpt-6.1-sol"))).toEqual(expect.arrayContaining(["sol", "6.1 sol", "gpt 6.1 sol"]))
+    expect(compareVersions("5.10", "5.9")).toBeGreaterThan(0)
   })
 
-  it("shows natural short names", () => {
-    expect(displayAliases(m("claudeAgent/claude-opus-5-5"))).toEqual(["opus", "opus 5.5"])
-    expect(displayAliases(m("codex/gpt-6.1-sol"))).toEqual(["sol", "6.1 sol"])
+  it("follows new versions: a bare name is the newest one, from the vendor's own provider", () => {
+    expect(resolve("fix it").lead).toEqual(m("claudeAgent/claude-opus-5-6"))
+    expect(resolve("fix it", undefined, policy, [...catalog, ...offered("claudeAgent/claude-opus-5-7")]).lead?.model).toBe("claude-opus-5-7")
+    expect(resolve("have sol subagents check it").mentioned[0]!.selection.model).toBe("gpt-6.1-sol")
+    expect(resolve("do it with antigravity opus").lead).toEqual(m("antigravity/claude-opus-5-6"))
+  })
+
+  it("keeps a pinned version, and options on a name", () => {
+    expect(resolve("x", undefined, { ...policy, model: m("claudeAgent/claude-opus-5-5") }).lead?.model).toBe("claude-opus-5-5")
+    expect(resolve("x", undefined, { ...policy, model: "opus:effort=high" }).lead).toEqual(m("claudeAgent/claude-opus-5-6:effort=high"))
+    expect(resolve("x", undefined, { ...policy, model: null })).toMatchObject({ lead: null, unavailable: [] })
   })
 
   it("handles the example request", () => {
-    const r = resolveModels(policy, "continue this task with opus, spin up fable and astra subagents to review the final plan, then execute with 6.1 sol")
-    expect(r.lead).toEqual(m("claudeAgent/claude-opus-5-5"))
+    const r = resolve("continue this task with opus, spin up fable and astra subagents to review the final plan, then execute with 6.1 sol")
+    expect(r.lead?.model).toBe("claude-opus-5-6")
     expect(r.leadSource).toBe("request")
     expect(r.mentioned.map((x) => [x.selection.model, x.mentionedAs[0]])).toEqual([
-      ["claude-fable-5-1", "fable"],
+      ["claude-fable-5-2", "fable"],
       ["gpt-6-astra", "astra"],
       ["gpt-6.1-sol", "6.1 sol"],
     ])
-    expect(r.mentioned[1]!.selection.options).toEqual({ reasoningEffort: "high" }) // configured options carry over
   })
 
   it("doesn't pick a model named only for subagents as the lead", () => {
-    const r = resolveModels(policy, "spin up 6.1 sol subagents to explore, then finish it with opus")
+    const r = resolve("spin up 6.1 sol subagents to explore, then finish it with opus 5.5")
     expect(r.lead?.model).toBe("claude-opus-5-5")
     expect(r.mentioned.map((x) => x.selection.model)).toEqual(["gpt-6.1-sol"])
   })
 
-  it("falls back to the default and ignores models that aren't allowed", () => {
-    const r = resolveModels(policy, "fix the flaky test, use haiku if you like")
-    expect(r.lead?.model).toBe("claude-sonnet-5-5")
-    expect(r.leadSource).toBe("default")
+  it("honours nicknames, which may point at a name", () => {
+    expect(resolve("do it with the big one", undefined, { ...policy, aliases: { "the big one": "sol:reasoningEffort=high" } }).lead).toEqual(m("codex/gpt-6.1-sol:reasoningEffort=high"))
+  })
+
+  it("reads --model as a name, a spec or another tool's spec, and refuses what T3 doesn't have", () => {
+    expect(resolve("x", "opus").lead?.model).toBe("claude-opus-5-6")
+    expect(resolve("x", "claudeAgent/claude-opus-5-5:effort=high").lead?.options).toEqual({ effort: "high" })
+    expect(resolve("x", "openai/gpt-6-astra").lead).toEqual(m("codex/gpt-6-astra"))
+    expect(() => resolve("x", "codex/gpt-9")).toThrow(/T3 doesn't offer a model called "codex\/gpt-9"/)
+  })
+
+  it("reports a version T3 doesn't have instead of using another", () => {
+    const r = resolve("use sol to write it and have opus 4.9 subagents review it")
+    expect(r.lead?.model).toBe("gpt-6.1-sol")
     expect(r.mentioned).toEqual([])
-    expect(r.subagents.map((x) => x.selection.model)).toEqual(["claude-fable-5-1", "gpt-6-astra", "gpt-6.1-sol", "gpt-6-sol"])
+    expect(r.unavailable).toEqual(["opus 4.9"])
+    expect(describeResolution(r)).toMatch(/Not available in T3: opus 4\.9/)
+    // T3's list only shows current models: older ones are searched for first.
+    expect(searchTerms(policy, "have opus 4.9 review it", undefined, catalog)).toEqual(["opus"])
+    expect(searchTerms(policy, "have opus review it", undefined, catalog)).toEqual([])
   })
 
-  it("prefers the first-listed model for an ambiguous family name, and honours nicknames", () => {
-    expect(resolveModels(policy, "have sol subagents check it").mentioned[0]!.selection.model).toBe("gpt-6.1-sol")
-    const r = resolveModels({ ...policy, aliases: { "the big one": "claudeAgent/claude-opus-5-5" } }, "do it with the big one")
-    expect(r.lead?.model).toBe("claude-opus-5-5")
-  })
-
-  it("validates --model against the allowed leads", () => {
-    expect(resolveModels(policy, "x", "opus").lead?.model).toBe("claude-opus-5-5")
-    expect(resolveModels(policy, "x", "claudeAgent/claude-opus-5-5:effort=high").lead?.options).toEqual({ effort: "high" })
-    expect(() => resolveModels({ ...policy, allModels: false }, "x", "fable")).toThrow(/isn't allowed as the lead/)
-    expect(resolveModels(policy, "x", "fable").lead?.model).toBe("claude-fable-5-1") // every allowed model may lead by default
-    expect(() => resolveModels(policy, "x", "codex/gpt-9")).toThrow(/isn't allowed/)
-  })
-
-  it("reports a model T3 offers but the host doesn't allow, instead of ignoring it", () => {
-    const catalog = [m("codex/gpt-6-astra"), m("codex/gpt-6-luna"), m("claudeAgent/claude-opus-5-5")]
-    const closed = { ...policy, allModels: false }
-    const r = resolveModels(closed, "use Opus to judge it, and use Luna subagents to research it", undefined, catalog)
-    expect(r.lead?.model).toBe("claude-opus-5-5")
-    expect(r.notAllowed).toEqual([{ selection: m("codex/gpt-6-luna"), mentionedAs: ["luna"] }])
-    expect(describeResolution(r)).toMatch(/Not allowed on this host.*luna \(codex\/gpt-6-luna\).*config add subagentModels codex\/gpt-6-luna/)
-    // Allowed models and words that aren't models are not reported.
-    expect(resolveModels(closed, "have astra review it", undefined, catalog).notAllowed).toBeUndefined()
-    expect(resolveModels({ ...closed, subagentModels: [...policy.subagentModels, m("codex/gpt-6-luna")] }, "use luna subagents", undefined, catalog).mentioned[0]?.selection.model).toBe("gpt-6-luna")
-  })
-
-  it("allows every model T3 offers by default, with configured models first for shared names", () => {
-    const catalog = [m("codex/gpt-6.2-sol"), m("codex/gpt-6-luna"), m("antigravity/claude-opus-5-5"), m("grok/grok-build"), m("kiro/default"), m("antigravity/gemini-3.8-flash")]
-    const r = resolveModels(policy, "use Luna subagents to research it, then finish with 6.2 sol", undefined, catalog)
-    expect(r.notAllowed).toBeUndefined()
-    expect(r.lead?.model).toBe("gpt-6.2-sol")
-    expect(r.mentioned.map((x) => x.selection.model)).toEqual(["gpt-6-luna"])
-    expect(r.others?.map((s) => s.model)).toEqual(expect.arrayContaining(["claude-opus-5-5", "grok-build", "default", "gemini-3.8-flash"]))
-    // Shared names go to the host's own list; the catalog copy is reachable by provider.
-    expect(resolveModels(policy, "do it with opus", undefined, catalog).lead).toEqual(m("claudeAgent/claude-opus-5-5"))
-    expect(resolveModels(policy, "do it with antigravity opus", undefined, catalog).lead).toEqual(m("antigravity/claude-opus-5-5"))
-    expect(resolveModels(policy, "have sol subagents check it", undefined, catalog).mentioned[0]!.selection.model).toBe("gpt-6.1-sol")
-    expect(resolveModels(policy, "x", "codex/gpt-6-luna", catalog).lead?.model).toBe("gpt-6-luna")
-    // Generic words don't pick a catalog model; its qualified names do.
-    const plain = resolveModels(policy, "build the default flash screen", undefined, catalog)
-    expect([plain.leadSource, plain.mentioned]).toEqual(["default", []])
-    expect(resolveModels(policy, "run it on kiro", undefined, catalog).lead).toEqual(m("kiro/default"))
-    expect(resolveModels(policy, "use grok build", undefined, catalog).lead).toEqual(m("grok/grok-build"))
+  it("doesn't read ordinary words as models", () => {
+    const plain = resolve("build the default flash screen, try opus 3 times at most")
+    expect([plain.mentioned, plain.unavailable]).toEqual([[], []])
+    const neon = [...catalog, ...offered("antigravity/gemini-4-neon")]
+    expect(resolve("deploy the database to neon", undefined, policy, neon).leadSource).toBe("default")
+    expect(resolve("do it with gemini neon", undefined, policy, neon).lead?.model).toBe("gemini-4-neon")
+    expect(resolve("run it on kiro").lead).toEqual(m("kiro/default"))
+    expect(resolve("use grok build").lead).toEqual(m("grok/grok-build"))
   })
 })

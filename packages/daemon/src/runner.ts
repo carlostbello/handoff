@@ -23,6 +23,7 @@ import {
   type ModelSelection,
   type DiagnosticPayload,
   type ErrorPayload,
+  type ResendRequest,
   type DeliveryNotice,
   type InputRequestPayload,
   type InputSpec,
@@ -38,20 +39,19 @@ import {
 } from "@handoff/shared"
 import { git, gitOk, revParse, commitList, slugify, GitError } from "@handoff/shared/git"
 import { STATE_DIR, STATE_PATH, loadConfig, loadDevices, readJson, writeJsonAtomic, type DaemonConfig } from "./config.js"
-import { ACTIVE_STATUSES, T3, T3AuthError, T3_WAIT_MAX_MS } from "./t3.js"
+import { ACTIVE_STATUSES, T3, T3AuthError, T3OutdatedError, T3ToolError, T3_WAIT_MAX_MS } from "./t3.js"
 
 /** The subset of the T3 client the runner uses (lets tests substitute a fake). */
 export type T3Like = Pick<
   T3,
   | "ensureProject"
-  | "findThreadByTitle"
+  | "findLaunch"
   | "launch"
   | "wait"
   | "activeSubagents"
   | "lastUserMessage"
   | "send"
   | "configure"
-  | "finalRunStatus"
   | "thread"
   | "finalAssistantText"
   | "pendingRequests"
@@ -61,8 +61,8 @@ export type T3Like = Pick<
   | "close"
 > &
   Partial<Pick<T3, "catalog">>
-import { buildFollowUpPrompt, buildPrompt, type ContextFiles, type InputsContext } from "./prompt.js"
-import { describeResolution, resolveModels } from "./models.js"
+import { buildFollowUpPrompt, buildPrompt, inputsGuide, isHandoffPrompt, type ContextFiles, type FollowUpCode, type InputsContext } from "./prompt.js"
+import { describeResolution, describeSteps, resolveModels, searchTerms, type CatalogModel, type ResolvedModels } from "./models.js"
 import { NOTE_PREFIX, combineNotes, deliveryNote, importInputs, parseBlocked, parseInputRequest, splitPayload, type ImportedInput } from "./inputs.js"
 
 type Phase = "claimed" | "launched" | "collecting" | "uploaded" | "failed" | "cancelled"
@@ -83,16 +83,30 @@ interface LocalJob {
   askedRequests?: string[]
   /** The opencode session this job came from. */
   sessionId?: string
-  /** Set when this job continued an existing thread: its latest run before the follow-up was sent. */
-  baselineRunId?: string | null
+  /** The run that answers this job's latest message; unset means the thread's latest. */
+  runId?: string
+  /** How T3 says the work ended, and in which run. */
+  resultRun?: { runId: string; status: string }
+  /** Errors in a row on this step; the job keeps its place and tries again. */
+  trouble?: { since: number; count: number; message: string; told?: boolean }
+  /** The outcome still has to reach the relay (it was unreachable). */
+  unreported?: { status: "failed" | "cancelled"; message?: string; code?: string }
   /** Inputs the agent asked the client for, from files in `<jobDir>/requests/`. */
   inputRequests?: InputRequestRecord[]
   /** Delivery jobs the client announced for this job; `claimed` once this host claimed one. */
   expectedDeliveries?: Array<{ id: string; claimed?: boolean }>
+  /** Deliveries dealt with, so a repeated notice doesn't bring one back. */
+  settledDeliveries?: string[]
   /** Messages for the agent, sent into the thread once it is idle. */
   notes?: string[]
   /** How many note messages were sent (for stable client request ids). */
   notesSent?: number
+  /** How many of `notes` the message being sent holds, so a retry sends the same one. */
+  notesSending?: number
+  /** Answers from the client to the agent's questions, not passed to T3 yet. */
+  replies?: ReplyPayload[]
+  /** The client cancelled this job. */
+  cancelRequested?: boolean
 }
 
 interface InputRequestRecord {
@@ -122,9 +136,17 @@ interface Conversation {
   threadId: string
   threadTitle: string
   branch: string
-  /** The newest commit of `branch` the device has received. */
+  /** The newest commit of `branch` sent to the device. */
   deliveredHead: string
-  /** The thread's latest run when the device was last brought up to date. */
+  /** The newest commit the device has confirmed having: every bundle builds on this one. */
+  confirmedHead?: string
+  /** Results sent and not confirmed yet, oldest first. */
+  pending?: Array<{ jobId: string; head: string }>
+  /** An update being sent; a retry reuses its id, so it can't arrive twice. */
+  outgoing?: { id: string; runId: string | null }
+  /** The device couldn't unpack a result: send the work again as job `id`, built on commits it has. */
+  resend?: { id: string; have: string[]; replaces: string[] }
+  /** The run whose answer the device was last sent. */
   lastRunId: string | null
   lastSummaryHash?: string
   /** The device's newest job in this conversation (a handoff or an update). */
@@ -156,6 +178,14 @@ const CONVERSATION_TTL_MS = 14 * 24 * 60 * 60 * 1000
 const RELAY_SAFETY_POLL_MS = 5 * 60 * 1000
 /** How long the agent waits for material it asked the user's machine for before carrying on without it. */
 const INPUT_WAIT_MS = 15 * 60 * 1000
+/** Keep retrying a step this long before returning whatever there is. */
+const GIVE_UP_MS = 12 * 60 * 60 * 1000
+/** Warn the user when T3's login is about to run out. */
+const LOGIN_WARNING_MS = 3 * 24 * 60 * 60 * 1000
+/** Refusals that trying again can't change. */
+const DEFINITE_CODES = ["protocol", "needs_full_bundle", "model_unavailable", "unpaired_device", "thread_busy"]
+/** Phases in which this host still has work to do on a job. */
+const OPEN_PHASES: readonly Phase[] = ["claimed", "launched", "collecting"]
 /** Restart (via launchd) after the relay has been unreachable this long. */
 const RELAY_RESTART_AFTER_MS = 20 * 60 * 1000
 
@@ -177,13 +207,12 @@ export class Runner {
     this.syncRequested = true
     this.wake?.()
   }
-  private replies = new Map<string, ReplyPayload[]>()
-  /** How long a thread must stay idle, with no subagents working, before its result is collected. */
-  settleMs = 20_000
+  /** Pause between checks while a thread is idle but its job can't finish yet. */
+  pollMs = 5_000
+  /** First pause after an error; it doubles up to five minutes. */
+  retryMs = 5_000
   /** How long the agent waits for material from the client before carrying on without it. */
   inputWaitMs = INPUT_WAIT_MS
-  private cancels = new Set<string>()
-
   constructor(
     private config: DaemonConfig,
     t3?: T3Like,
@@ -201,14 +230,18 @@ export class Runner {
     this.state = { ...EMPTY_STATE(), ...(await readJson<State>(STATE_PATH)) }
     for (;;) {
       const claimed = await this.syncRelay()
-      while (this.active.size) await Promise.all([...this.active.values()])
+      while (this.active.size || this.retrying.size) await Promise.all([...this.active.values(), ...(this.retrying.size ? [new Promise((r) => setTimeout(r, 20))] : [])])
       if (!claimed) break
     }
     await this.pollConversations()
   }
 
-  private async save(): Promise<void> {
-    await writeJsonAtomic(STATE_PATH, this.state)
+  /** One write at a time, so an older snapshot can't land after a newer one. */
+  private saving: Promise<void> = Promise.resolve()
+  private save(): Promise<void> {
+    const next = this.saving.then(() => writeJsonAtomic(STATE_PATH, this.state))
+    this.saving = next.catch(() => {})
+    return next
   }
 
   private async update(job: LocalJob, patch: Partial<LocalJob>): Promise<void> {
@@ -225,7 +258,7 @@ export class Runner {
 
     // Resume interrupted jobs first.
     for (const job of Object.values(this.state.jobs)) {
-      if (job.phase === "claimed" || job.phase === "launched" || job.phase === "collecting") this.spawn(job.id)
+      if (OPEN_PHASES.includes(job.phase)) this.spawn(job.id)
     }
 
     let lastSync = 0
@@ -310,7 +343,8 @@ export class Runner {
     this.config = { ...this.config, ...settings }
   }
 
-  /** Claims queued jobs up to the concurrency limit. Returns how many were claimed. */
+  private lastOrphanCheck = 0
+
   /** New client events, then claim queued jobs up to the concurrency limit. One relay request per page. */
   private async syncRelay(): Promise<number> {
     await this.reloadSettings()
@@ -324,12 +358,29 @@ export class Runner {
       await this.save()
       if (page.events.length < 200) break
     }
+    await this.reportOutcomes()
     // Deliveries are cheap and a running job is waiting on them: handle them now, outside the
     // concurrency limit (a full slot must not block the delivery its own job waits for).
     const expected = this.expectedDeliveries()
     for (const [id, { parent, claimed }] of expected) {
       const record = queued.find((j) => j.id === id)
       if (claimed || record) await this.processDelivery(parent, id, record)
+    }
+    // A claim whose answer got lost: the relay says it's ours, so it is never offered again.
+    if (Date.now() - this.lastOrphanCheck >= RELAY_SAFETY_POLL_MS) {
+      const orphans = (await this.relay.jobs("claimed")).filter((j) => !this.state.jobs[j.id])
+      this.lastOrphanCheck = Date.now()
+      for (const job of orphans) {
+        const delivery = expected.get(job.id)
+        if (delivery) {
+          await this.update(delivery.parent, { expectedDeliveries: delivery.parent.expectedDeliveries!.map((d) => (d.id === job.id ? { ...d, claimed: true } : d)) })
+          await this.processDelivery(delivery.parent, job.id, job)
+          continue
+        }
+        log(`job ${job.id}: claimed earlier but never started; picking it up`)
+        await this.update({ id: job.id, deviceId: job.deviceId, phase: "claimed", startedAt: Date.now() }, {})
+        this.spawn(job.id)
+      }
     }
     let claimedCount = 0
     for (const job of queued.reverse()) {
@@ -346,8 +397,9 @@ export class Runner {
 
   private async handleEvent(ev: RelayEvent): Promise<void> {
     if (ev.kind === "diag") return this.recordDiagnostic(ev)
-    if (!this.state.jobs[ev.jobId]) return
     try {
+      if (ev.kind === "reply" && ev.from === "device" && (await this.applyResend(ev))) return
+      if (!this.state.jobs[ev.jobId]) return
       await this.applyEvent(ev)
     } catch (err) {
       log(`skipping unreadable event ${ev.seq} for job ${ev.jobId}:`, (err as Error).message)
@@ -375,18 +427,20 @@ export class Runner {
     }
   }
 
-  private catalog: { at: number; models: ModelSelection[] } | null = null
+  private catalog: { at: number; models: CatalogModel[] } | null = null
 
-  /** Every model T3 offers (to recognise names the host doesn't allow). Cached; empty if T3 can't say. */
-  private async modelCatalog(): Promise<ModelSelection[]> {
-    if (this.catalog && Date.now() - this.catalog.at < 10 * 60 * 1000) return this.catalog.models
-    try {
-      const models = (await this.t3.catalog?.()) ?? []
+  /** What the names in a request mean right now. An unreachable catalog only costs the short names. */
+  private async chooseModels(instructions: string, flag?: string): Promise<ResolvedModels> {
+    if (!this.catalog || Date.now() - this.catalog.at > 10 * 60 * 1000) {
+      const models = (await this.t3.catalog?.().catch(() => undefined)) ?? this.catalog?.models ?? []
       this.catalog = { at: Date.now(), models }
-      return models
-    } catch {
-      return this.catalog?.models ?? []
     }
+    const models = [...this.catalog.models]
+    for (const term of searchTerms(this.config, instructions, flag, models)) {
+      const found = (await this.t3.catalog?.(term).catch(() => [])) ?? []
+      models.push(...found.filter((f) => !models.some((m) => m.instanceId === f.instanceId && m.model === f.model)))
+    }
+    return resolveModels(this.config, instructions, flag, models)
   }
 
   /** The agent's open questions. Forwarding them is optional: if T3 can't list them, the job carries on. */
@@ -411,26 +465,50 @@ export class Runner {
     return sealJson(payload, await this.deviceKey(job.deviceId), this.config.keys, sealContext.event(kind, job.id))
   }
 
+  /**
+   * The device couldn't unpack a result because it lacks commits the bundle builds on: send the
+   * thread's work again, built only on commits it says it has.
+   */
+  private async applyResend(ev: RelayEvent): Promise<boolean> {
+    const request = await this.openEvent<ResendRequest | ReplyPayload | DeliveryNotice>(ev)
+    if (request.type !== "resend") return false
+    const conversation = Object.values(this.state.conversations).find((c) => c.deviceId === ev.deviceId && c.threadId === request.threadId)
+    if (!conversation) {
+      log(`resend of ${ev.jobId}: the thread is no longer tracked`)
+      return true
+    }
+    const have = request.have.filter((c) => /^[0-9a-f]{40}([0-9a-f]{24})?$/.test(c)).slice(0, 50)
+    conversation.resend = { id: ulid(), have, replaces: [...new Set([...(conversation.resend?.replaces ?? []), ev.jobId])] }
+    await this.save()
+    log(`conversation ${conversation.threadId}: the client lacks commits for ${ev.jobId}; sending it again`)
+    return true
+  }
+
   private async applyEvent(ev: RelayEvent): Promise<void> {
     if (ev.from !== "device" || ev.deviceId !== this.state.jobs[ev.jobId]?.deviceId) return
     if (ev.kind === "cancel") {
       await this.openEvent(ev)
-      this.cancels.add(ev.jobId)
-      const job = this.state.jobs[ev.jobId]
-      if (job?.threadId) await this.t3.interrupt(job.threadId, "Cancelled from client", `handoff-cancel-${ev.jobId}`).catch(() => {})
+      const job = this.state.jobs[ev.jobId]!
+      if (!OPEN_PHASES.includes(job.phase)) return
+      await this.update(job, { cancelRequested: true })
+      if (job.threadId) await this.t3.interrupt(job.threadId, "Cancelled from client", `handoff-cancel-${ev.jobId}`).catch(() => {})
+      // It may be between two attempts.
+      this.spawn(job.id)
     } else if (ev.kind === "reply") {
       const reply = await this.openEvent<ReplyPayload | DeliveryNotice>(ev)
       if (reply.type === "inputs") {
         // Inputs are on their way in a separate job; claim it as soon as it is queued.
         const job = this.state.jobs[ev.jobId]!
         if (!/^[0-9A-Z]{26}$/.test(reply.deliveryJobId) || this.state.jobs[reply.deliveryJobId]) return
+        if (job.settledDeliveries?.includes(reply.deliveryJobId)) return
         if (!job.expectedDeliveries?.some((d) => d.id === reply.deliveryJobId)) {
           await this.update(job, { expectedDeliveries: [...(job.expectedDeliveries ?? []), { id: reply.deliveryJobId }] })
         }
         this.requestSync()
         return
       }
-      this.replies.set(ev.jobId, [...(this.replies.get(ev.jobId) ?? []), reply])
+      const job = this.state.jobs[ev.jobId]!
+      await this.update(job, { replies: [...(job.replies ?? []), reply] })
     }
   }
 
@@ -450,6 +528,8 @@ export class Runner {
    * `opened` is the request plaintext when it was already downloaded (a delivery claimed as a handoff).
    */
   private async processDelivery(parent: LocalJob, id: string, record?: JobRecord, opened?: Uint8Array): Promise<void> {
+    // The handoff itself hasn't been unpacked yet: its material waits for that.
+    if (!parent.repoDir && parent.phase === "claimed" && !opened) return
     const entry = () => parent.expectedDeliveries?.find((d) => d.id === id)
     let requestId: string | undefined
     try {
@@ -477,7 +557,7 @@ export class Runner {
         items: delivered.map((input, i) => ({ input, bytes: bundles[i]! })),
       })
       const receipt: InputsReceipt = { v: PROTOCOL_VERSION, kind: "inputs-receipt", jobId: id, parentJobId: parent.id, imported: imported.map((i) => i.name) }
-      await this.relay.uploadResult(id, await seal(packContainer(receipt), deviceKey, this.config.keys, sealContext.result(id)))
+      await this.uploadResult(id, await seal(packContainer(receipt), deviceKey, this.config.keys, sealContext.result(id)))
       const note = deliveryNote({ inputsDir: join(this.jobDir(parent.id), "inputs"), imported, refused: [...refused, ...failed], ...(manifest.message ? { message: manifest.message } : {}) })
       await this.settleDelivery(parent, id, note, requestId, [...delivered.map((d) => d.name), ...refused.map((r) => r.name)])
       await this.notify(parent, imported.length ? `Received from the user's machine: ${imported.map((i) => i.name).join(", ")}` : "The user's machine sent no inputs")
@@ -509,6 +589,7 @@ export class Runner {
       requestId ? r.requestId === requestId : names ? r.inputs.every((i) => names.includes(i.name)) : true
     await this.update(parent, {
       expectedDeliveries: (parent.expectedDeliveries ?? []).filter((d) => d.id !== id),
+      settledDeliveries: [...(parent.settledDeliveries ?? []), id],
       inputRequests: (parent.inputRequests ?? []).map((r) => (!r.answered && answers(r) ? { ...r, answered: true } : r)),
       notes: [...(parent.notes ?? []), note],
     })
@@ -566,15 +647,14 @@ export class Runner {
 
   /** Send queued notes into the thread as one message; the caller makes sure the thread is idle. */
   private async sendNotes(job: LocalJob, threadId: string): Promise<void> {
-    const count = job.notes?.length ?? 0
-    if (!count) return
-    const message = combineNotes(job.notes!.slice(0, count))
+    if (!job.notes?.length) return
+    // Fixed before sending: a retry must repeat this message, not one with later notes added.
+    if (!job.notesSending) await this.update(job, { notesSending: job.notes.length })
+    const count = job.notesSending!
     const n = (job.notesSent ?? 0) + 1
-    // Like a follow-up: the job waits for the run this message starts.
-    await this.update(job, { baselineRunId: (await this.t3.thread(threadId)).latestRunId })
-    await this.t3.send(threadId, message, `handoff-note-${job.id}-${n}`)
-    // Notes queued while sending stay for the next message.
-    await this.update(job, { notes: (job.notes ?? []).slice(count), notesSent: n })
+    const runId = await this.t3.send(threadId, combineNotes(job.notes.slice(0, count)), `handoff-note-${job.id}-${n}`)
+    // The job now waits for the run this message starts. Later notes go into the next message.
+    await this.update(job, { runId, notes: job.notes.slice(count), notesSent: n, notesSending: undefined })
   }
 
   // ---------- job lifecycle ----------
@@ -604,44 +684,109 @@ export class Runner {
 
   private async fail(job: LocalJob, message: string, code?: string): Promise<void> {
     log(`job ${job.id} failed: ${message}`)
-    try {
-      const payload: ErrorPayload = { message, ...(code ? { code } : {}) }
-      // Unpaired devices get no event (there's no trusted key to encrypt to), only the status.
-      if (code !== "unpaired_device") await this.relay.postEvent(job.id, "error", await this.sealEvent(job, "error", payload))
-      await this.relay.setStatus(job.id, "failed", code)
-    } catch (err) {
-      log(`job ${job.id}: could not report failure:`, (err as Error).message)
+    await this.update(job, { phase: "failed", trouble: undefined, unreported: { status: "failed", message, ...(code ? { code } : {}) } })
+    await this.reportOutcomes()
+  }
+
+  private async cancel(job: LocalJob): Promise<void> {
+    log(`job ${job.id} cancelled`)
+    // The cancel may have arrived while the thread was being started.
+    if (job.threadId) await this.t3.interrupt(job.threadId, "Cancelled from client", `handoff-cancel-${job.id}-end`).catch(() => {})
+    await this.update(job, { phase: "cancelled", trouble: undefined, unreported: { status: "cancelled" } })
+    // The cancelled run is not an update to send; later work in the thread is.
+    const conversation = Object.values(this.state.conversations).find((c) => c.activeJobId === job.id)
+    if (conversation) {
+      conversation.activeJobId = undefined
+      // Cancelled before its message was sent, whatever runs in the thread is earlier work, still wanted.
+      const last = job.threadId ? await this.t3.wait(conversation.threadId, 10_000).catch(() => null) : null
+      if (last?.runId) conversation.lastRunId = last.resultRun?.runId ?? last.runId
+      await this.save()
     }
-    await this.update(job, { phase: "failed" })
+    await this.reportOutcomes()
+  }
+
+  /** Tell the relay and the client about ended jobs; one that can't be told yet is tried again on the next sync. */
+  private async reportOutcomes(): Promise<void> {
+    for (const job of Object.values(this.state.jobs)) {
+      const outcome = job.unreported
+      if (!outcome) continue
+      try {
+        // Unpaired devices get no event (there's no trusted key to encrypt to), only the status.
+        if (outcome.status === "failed" && outcome.code !== "unpaired_device") {
+          const payload: ErrorPayload = { message: outcome.message ?? "failed", ...(outcome.code ? { code: outcome.code } : {}) }
+          await this.relay.postEvent(job.id, "error", await this.sealEvent(job, "error", payload))
+        }
+        await this.relay.setStatus(job.id, outcome.status, outcome.code)
+      } catch (err) {
+        log(`job ${job.id}: could not report that it ${outcome.status === "failed" ? "failed" : "was cancelled"}:`, (err as Error).message)
+        // Anything but an outage won't change by asking again (the relay has already closed the job).
+        if (err instanceof RelayError && err.retryable) return
+      }
+      await this.update(job, { unreported: undefined })
+    }
   }
 
   private async process(jobId: string): Promise<void> {
     const job = this.state.jobs[jobId]!
     try {
+      if (job.cancelRequested) return await this.cancel(job)
       if (job.phase === "claimed") await this.prepareAndLaunch(job)
-      if (this.cancels.has(job.id)) return this.cancel(job)
+      if (this.stopping) return
+      if (job.cancelRequested) return await this.cancel(job)
       if (job.phase === "launched") await this.waitForThread(job)
-      if (this.cancels.has(job.id)) return this.cancel(job)
+      if (job.cancelRequested) return await this.cancel(job)
       if (job.phase === "collecting") await this.collectAndUpload(job)
+      if (job.trouble) await this.update(job, { trouble: undefined })
     } catch (err) {
-      if (err instanceof T3AuthError) {
-        // Leave the job resumable; it will retry once the user logs in again.
-        log(`job ${job.id}: ${err.message}`)
-        await this.notify(job, `Host cannot reach T3: ${err.message}. The job will resume after re-login.`)
-        await new Promise((r) => setTimeout(r, 5 * 60 * 1000))
-        if (!this.stopping) setTimeout(() => this.spawn(job.id), 0)
-        return
-      }
-      const code = (err as { code?: string }).code
-      await this.fail(job, (err as Error).message, typeof code === "string" ? code : undefined)
+      if (this.stopping) return
+      await this.handleTrouble(job, err as Error)
     }
   }
 
-  private async cancel(job: LocalJob): Promise<void> {
-    await this.relay.setStatus(job.id, "cancelled").catch(() => {})
-    await this.update(job, { phase: "cancelled" })
-    log(`job ${job.id} cancelled`)
+  /**
+   * An error says something about this host's connections, not about the agent's work, so it doesn't
+   * end the job: the step is tried again. A job only fails when it can't start (a refused request),
+   * or when nothing worked for hours and there is nothing to return.
+   */
+  private async handleTrouble(job: LocalJob, err: Error): Promise<void> {
+    const code = (err as { code?: unknown }).code
+    const started = job.phase !== "claimed"
+    const trouble = { since: job.trouble?.since ?? Date.now(), count: (job.trouble?.count ?? 0) + 1, message: err.message, told: job.trouble?.told }
+    const connection = err instanceof T3AuthError || (err instanceof RelayError && err.retryable) || /fetch failed|ECONN|ETIMEDOUT|socket|T3 server not found/i.test(err.message)
+    const lasted = Date.now() - trouble.since
+    const definite = typeof code === "string" && DEFINITE_CODES.includes(code)
+    if (!started && !connection && (definite || err instanceof T3OutdatedError || trouble.count >= 3)) {
+      return this.fail(job, err.message, definite ? code : undefined)
+    }
+    const overdue = job.phase === "launched" && !connection && Date.now() > job.startedAt + this.config.jobTimeoutMinutes * 60_000
+    if (threadGone(err) || lasted > GIVE_UP_MS || overdue) {
+      if (!started || job.phase === "collecting") return this.fail(job, err.message)
+      log(`job ${job.id}: ${err.message}; returning what the branch has`)
+      await this.update(job, { phase: "collecting", resultRun: { runId: "", status: "unknown" }, trouble: undefined })
+      return this.retry(job.id, 0)
+    }
+    await this.update(job, { trouble })
+    log(`job ${job.id}: ${err.message}; trying again (attempt ${trouble.count})`)
+    // Tell the user once, and only about trouble that lasts or needs them.
+    if (!trouble.told && (err instanceof T3AuthError || trouble.count >= 3)) {
+      const what = err instanceof T3AuthError ? `The host can't use T3: ${err.message}` : `The host hit a problem and keeps trying: ${err.message}`
+      await this.update(job, { trouble: { ...trouble, told: true } })
+      await this.notify(job, `${what}. The handoff continues when that's fixed.`, true)
+    }
+    this.retry(job.id, Math.min(5 * 60_000, this.retryMs * 2 ** Math.min(10, trouble.count - 1)))
   }
+
+  private retry(jobId: string, ms: number): void {
+    const soon = ms <= 30_000
+    if (soon) this.retrying.add(jobId)
+    setTimeout(() => {
+      this.retrying.delete(jobId)
+      if (!this.stopping) this.spawn(jobId)
+    }, ms)
+  }
+
+  /** Jobs about to be tried again; a single pass (`runOnce`) waits for them. */
+  private retrying = new Set<string>()
 
   private jobDir(id: string): string {
     return join(this.config.jobsDir, id)
@@ -684,7 +829,7 @@ export class Runner {
     const bundlePath = join(dir, "request.bundle")
     await writeFile(bundlePath, bundle, { mode: 0o600 })
     // Context the agent reads on demand, instead of a giant first message.
-    const files: ContextFiles = { transcript: join(dir, "transcript.md") }
+    const files: ContextFiles = { transcript: join(dir, "transcript.md"), guide: join(dir, "inputs-guide.md") }
     await writeFile(files.transcript, manifest.session.transcript, { mode: 0o600 })
     if (manifest.brief) {
       files.brief = join(dir, "brief.md")
@@ -719,6 +864,8 @@ export class Runner {
     }
     const snapshot = await revParse(repoDir, baseBranch)
     if (snapshot !== manifest.repo.snapshot) throw new Error(`snapshot mismatch: got ${snapshot}, expected ${manifest.repo.snapshot}`)
+    await this.update(job, { repoDir })
+    if (job.expectedDeliveries?.length) this.requestSync()
 
     // Extra material the brief asked for. One that can't be imported is reported to the agent, not fatal.
     let imported: ImportedInput[] = []
@@ -737,18 +884,20 @@ export class Runner {
       skipped: (manifest.skipped ?? []).filter((f) => typeof f === "string"),
     }
 
+    await writeFile(files.guide, inputsGuide(inputs), { mode: 0o600 })
+
     // Keep the mirror's own checkout on the latest snapshot so T3 sees a valid repo.
     const dirty = (await git(["status", "--porcelain"], { cwd: repoDir })).trim()
     if (!dirty) await git(["checkout", "-q", "-B", "handoff-mirror", snapshot], { cwd: repoDir }).catch(() => {})
 
     const project = await this.t3.ensureProject(repoDir, home.name)
-    // Model choice: --model, else a model named in the request, else the host default; all within the allowed lists.
-    const models = resolveModels(this.config, manifest.instructions, manifest.options.model, await this.modelCatalog())
+    // Model choice: --model, else a model named in the request, else the host default.
+    const models = await this.chooseModels(manifest.instructions, manifest.options.model)
 
     // A follow-up from the same opencode session continues that session's thread.
     const conversationKey = `${job.deviceId}:${manifest.session.id}`
     const conversation = this.state.conversations[conversationKey]
-    if (conversation && conversation.repoKey === repoKey && (await this.canContinue(conversation, snapshot))) {
+    if (conversation && conversation.repoKey === repoKey && (await this.canContinue(conversation))) {
       await this.update(job, { repoDir, baseBranch, branch: conversation.branch, snapshot, projectId: project.id, threadTitle: conversation.threadTitle, sessionId: manifest.session.id })
       await this.continueConversation(job, conversation, manifest, snapshot, files, models, inputs)
       return
@@ -760,15 +909,14 @@ export class Runner {
     await this.update(job, { repoDir, baseBranch, branch, snapshot, projectId: project.id, threadTitle, sessionId: manifest.session.id })
 
     // A crash between launch and the checkpoint below must not create a duplicate thread.
-    const existing = await this.t3.findThreadByTitle(project.id, `[${job.id.slice(-6)}]`)
-    let threadId = existing?.threadId
+    const requestId = `handoff-${job.id}`
+    let threadId = await this.t3.findLaunch(project.id, requestId, threadTitle)
+    if (!threadId && job.cancelRequested) return
     if (!threadId) {
-      await this.notify(job, describeResolution(models), true)
       const model = models.lead
       const message = buildPrompt({
         manifest,
         branch,
-        snapshot,
         files,
         models,
         instructions: this.config.instructions,
@@ -777,6 +925,7 @@ export class Runner {
       })
       threadId = await this.t3.launch({
         projectId: project.id,
+        clientRequestId: requestId,
         title: threadTitle,
         message,
         runtimeMode: this.config.runtimeMode,
@@ -787,6 +936,9 @@ export class Runner {
       })
     }
     await this.update(job, { threadId, phase: "launched" })
+    // The session moves on to this thread. Work still going on in its previous one keeps being
+    // followed, so results that finish later still arrive.
+    if (conversation && conversation.threadId !== threadId) this.state.conversations[`${conversationKey}:${conversation.threadId}`] = conversation
     this.state.conversations[conversationKey] = {
       deviceId: job.deviceId,
       sessionId: manifest.session.id,
@@ -797,14 +949,31 @@ export class Runner {
       threadTitle,
       branch,
       deliveredHead: snapshot,
+      confirmedHead: snapshot,
       lastRunId: null,
       lastJobId: job.id,
       activeJobId: job.id,
       updatedAt: Date.now(),
     }
     await this.save()
-    await this.relay.setStatus(job.id, "running")
-    await this.notify(job, `T3 thread started on branch ${branch}`)
+    await this.announceStart(job, `T3 is working on it in a new thread, on branch ${branch}. ${describeResolution(models)}`)
+  }
+
+  /** The handoff has reached T3: from here on the client shows it as received. */
+  private async announceStart(job: LocalJob, message: string): Promise<void> {
+    await this.showStatus(job, "running")
+    await this.notify(job, `Received. ${message}${this.loginWarning()}`, true)
+  }
+
+  /** The relay's status is for display; the work goes on whether or not it can be updated. */
+  private async showStatus(job: LocalJob, status: "running" | "needs_input"): Promise<void> {
+    await this.relay.setStatus(job.id, status).catch((err: Error) => log(`job ${job.id}: could not set the relay's status to ${status}: ${err.message}`))
+  }
+
+  private loginWarning(): string {
+    const left = (this.config.t3.tokenExpiresAt ?? Infinity) - Date.now()
+    if (left > LOGIN_WARNING_MS) return ""
+    return ` The host's T3 login ${left > 0 ? `expires ${new Date(Date.now() + left).toLocaleString()}` : "has expired"}: run \`handoff-daemon login\` there.`
   }
 
   /**
@@ -834,40 +1003,69 @@ export class Runner {
     return home
   }
 
-  /** The thread can take a follow-up if it still exists and the client built on what it last received. */
-  private async canContinue(conversation: Conversation, snapshot: string): Promise<boolean> {
-    const thread = await this.t3.thread(conversation.threadId).catch(() => null)
+  /** The thread can take a follow-up as long as it and its worktree still exist. */
+  private async canContinue(conversation: Conversation): Promise<boolean> {
+    // Not finding out is not the same as "gone": let the error retry the job.
+    const thread = await this.t3.thread(conversation.threadId).catch((err: unknown) => {
+      if (threadGone(err)) return null
+      throw err
+    })
     if (!thread?.worktreePath || !(await pathExists(thread.worktreePath))) return false
-    const tip = await revParse(conversation.repoDir, `refs/heads/${conversation.branch}`)
-    if (!tip) return false
-    return gitOk(["merge-base", "--is-ancestor", tip, snapshot], { cwd: conversation.repoDir })
+    return (await revParse(conversation.repoDir, `refs/heads/${conversation.branch}`)) !== null
   }
 
-  /** Send a follow-up into an existing thread, after bringing its branch up to the client's snapshot. */
+  /** Send a follow-up into an existing thread, on top of the client's latest snapshot. */
   private async continueConversation(
     job: LocalJob,
     conversation: Conversation,
     manifest: RequestManifest,
     snapshot: string,
     files: ContextFiles,
-    models: ReturnType<typeof resolveModels>,
+    models: ResolvedModels,
     inputs: InputsContext,
   ): Promise<void> {
     conversation.activeJobId = job.id
     conversation.updatedAt = Date.now()
     await this.save()
     await this.waitUntilIdle(job, conversation)
+    if (job.cancelRequested || this.stopping) return
     const thread = await this.t3.thread(conversation.threadId)
     const worktree = thread.worktreePath!
     await this.commitLeftovers(worktree)
-    await git(["merge", "--ff-only", "-q", snapshot], { cwd: worktree })
+    const code = await this.updateBranch(job, conversation, manifest, worktree, snapshot)
     const lead = await this.leadForFollowUp(conversation, thread, models)
-    await this.notify(job, `${lead} Continuing T3 thread "${conversation.threadTitle}".`, true)
-    const message = buildFollowUpPrompt({ manifest, branch: conversation.branch, snapshot, files, models, inputs })
-    await this.update(job, { threadId: conversation.threadId, baselineRunId: thread.latestRunId })
-    await this.t3.send(conversation.threadId, message, `handoff-${job.id}`)
-    await this.update(job, { phase: "launched" })
-    await this.relay.setStatus(job.id, "running")
+    const message = buildFollowUpPrompt({ manifest, branch: conversation.branch, files, models, inputs, code })
+    const runId = await this.t3.send(conversation.threadId, message, `handoff-${job.id}`)
+    await this.update(job, { threadId: conversation.threadId, runId, phase: "launched" })
+    await this.announceStart(job, `T3 is working on it in this session's thread, "${conversation.threadTitle}". ${lead}`)
+  }
+
+  /**
+   * Bring the thread's checkout in line with what the client just sent. If the two went different
+   * ways (the last result wasn't taken, or history was rewritten), the thread carries on from the
+   * client's code on a new branch; its earlier commits stay on the old one.
+   */
+  private async updateBranch(job: LocalJob, conversation: Conversation, manifest: RequestManifest, worktree: string, snapshot: string): Promise<FollowUpCode> {
+    const isAncestor = (a: string, b: string) => gitOk(["merge-base", "--is-ancestor", a, b], { cwd: worktree })
+    const tip = (await revParse(worktree, "HEAD"))!
+    // The user or the agent may have switched branches in this worktree: go by what is checked out.
+    const current = await git(["symbolic-ref", "--short", "-q", "HEAD"], { cwd: worktree }).catch(() => "")
+    let code: FollowUpCode
+    if (current === conversation.branch && (await isAncestor(snapshot, tip))) {
+      code = "unchanged"
+    } else if (current === conversation.branch && (await isAncestor(tip, snapshot))) {
+      await git(["merge", "--ff-only", "-q", snapshot], { cwd: worktree })
+      code = "updated"
+    } else {
+      const branch = `${this.config.branchPrefix}${slugify(manifest.brief?.slug || manifest.instructions || "follow-up", 32)}-${job.id.slice(-6).toLowerCase()}`
+      // A retry of this step finds the branch it made the first time.
+      const made = (await revParse(worktree, `refs/heads/${branch}`)) !== null
+      if (current !== branch) await git(["checkout", "-q", ...(made ? [branch] : ["-b", branch, snapshot])], { cwd: worktree })
+      code = { movedFrom: conversation.branch }
+      conversation.branch = branch
+    }
+    await this.update(job, { branch: conversation.branch })
+    return code
   }
 
   /**
@@ -877,10 +1075,10 @@ export class Runner {
   private async leadForFollowUp(
     conversation: Conversation,
     thread: { providerInstanceId?: string | null; model?: string | null },
-    models: ReturnType<typeof resolveModels>,
+    models: ResolvedModels,
   ): Promise<string> {
     const current = thread.providerInstanceId && thread.model ? `${thread.providerInstanceId}/${thread.model}` : "the thread's model"
-    const steps = models.mentioned.length ? ` Models named for steps: ${models.mentioned.map((m) => `${m.mentionedAs[0]} → ${formatModelSpec(m.selection)}`).join(", ")}.` : ""
+    const steps = describeSteps(models)
     const chosen = models.leadSource !== "default" ? models.lead : null
     if (!chosen || (chosen.instanceId === thread.providerInstanceId && chosen.model === thread.model)) {
       return `Lead model: ${current} (this thread's).${steps}`
@@ -891,8 +1089,8 @@ export class Runner {
     } catch (err) {
       log(`thread ${conversation.threadId}: couldn't switch model: ${(err as Error).message}`)
       // Still reachable as a subagent.
-      models.subagents.unshift({ selection: chosen, mentionedAs: [] })
-      return `Lead model: ${current}; T3 couldn't switch this thread to ${formatModelSpec(chosen)}, so it's available to the agent as a subagent instead.${steps}`
+      models.mentioned.unshift({ selection: chosen, mentionedAs: [formatModelSpec(chosen)] })
+      return `Lead model: ${current}; T3 couldn't switch this thread to ${formatModelSpec(chosen)}, so the agent can only use it as a subagent.${steps}`
     }
   }
 
@@ -900,13 +1098,11 @@ export class Runner {
   private async waitUntilIdle(job: LocalJob, conversation: Conversation): Promise<void> {
     const deadline = job.startedAt + this.config.jobTimeoutMinutes * 60 * 1000
     for (let told = false; ; ) {
-      const thread = await this.t3.thread(conversation.threadId)
-      const busy = ACTIVE_STATUSES.includes(thread.status) || (await this.t3.activeSubagents(conversation.projectId, conversation.threadId)).length > 0
-      if (!busy) return
-      if (Date.now() > deadline) throw new Error("the conversation's T3 thread stayed busy until the job timed out")
+      const state = await this.t3.wait(conversation.threadId, told ? T3_WAIT_MAX_MS : 1)
+      if (!state.timedOut || job.cancelRequested || this.stopping) return
+      if (Date.now() > deadline) throw Object.assign(new Error("the conversation's T3 thread stayed busy until the job timed out"), { code: "thread_busy" })
       if (!told) await this.notify(job, "The T3 thread is still working; the follow-up will start when it finishes")
       told = true
-      await new Promise((r) => setTimeout(r, Math.min(5000, this.settleMs)))
     }
   }
 
@@ -914,85 +1110,77 @@ export class Runner {
     const status = await git(["status", "--porcelain"], { cwd: worktree }).catch(() => "")
     if (!status.trim()) return
     await git(["add", "-A"], { cwd: worktree })
-    await git(["commit", "-q", "-m", message], {
+    // The repository's hooks and signing are for the user's commits; they could refuse this one.
+    await git(["-c", "commit.gpgsign=false", "commit", "-q", "--no-verify", "-m", message], {
       cwd: worktree,
       env: { GIT_AUTHOR_NAME: "handoff", GIT_AUTHOR_EMAIL: "handoff@localhost", GIT_COMMITTER_NAME: "handoff", GIT_COMMITTER_EMAIL: "handoff@localhost" },
     })
   }
 
+  /**
+   * The newest commit of the thread's work. An agent that switched to another branch on top of this
+   * one still gets its commits returned.
+   */
+  private async branchHead(repoDir: string, branch: string, worktree: string | null): Promise<string | null> {
+    const ref = `refs/heads/${branch}`
+    const head = await revParse(repoDir, ref)
+    const checkedOut = worktree ? await revParse(worktree, "HEAD") : null
+    if (!head || !checkedOut || checkedOut === head || !(await gitOk(["merge-base", "--is-ancestor", head, checkedOut], { cwd: repoDir }))) return head
+    await git(["update-ref", ref, checkedOut, head], { cwd: repoDir })
+    return checkedOut
+  }
+
+  /** Follow the thread until T3 says its work has settled, passing questions and material along. */
   private async waitForThread(job: LocalJob): Promise<void> {
     const threadId = job.threadId!
     const deadline = job.startedAt + this.config.jobTimeoutMinutes * 60 * 1000
     let needsInput = false
-    let idleSince: number | null = null
     let waitingOn = ""
-    for (;;) {
-      if (this.stopping) throw new Error("daemon stopping")
-      if (this.cancels.has(job.id)) return
-      // One wait per pass, within T3's limit; the job's own deadline is checked below.
-      const res = await this.t3.wait(threadId, T3_WAIT_MAX_MS)
+    for (let passes = 0; ; passes++) {
+      if (this.stopping || job.cancelRequested) return
+      // Only a whole pass without an error ends a run of trouble.
+      if (passes && job.trouble) await this.update(job, { trouble: undefined })
+      const res = await this.t3.wait(threadId, T3_WAIT_MAX_MS, job.runId)
       await this.scanInputRequests(job)
-      // A follow-up was sent to a thread whose previous run already finished: wait for the new run.
-      const followUpPending = job.baselineRunId !== undefined && res.runId === job.baselineRunId
-      if (followUpPending && Date.now() <= deadline) {
-        await new Promise((r) => setTimeout(r, Math.min(3000, this.settleMs)))
-        continue
-      }
-      if (res.timedOut || ACTIVE_STATUSES.includes(res.status)) {
-        idleSince = null
-      } else if (job.notes?.length) {
-        // The lead is idle: deliver what arrived meanwhile (inputs, request errors); it starts a new run.
+      const leadIdle = res.runId !== null && !ACTIVE_STATUSES.includes(res.status)
+      // Inputs the agent asked for and the user's machine hasn't sent yet.
+      const awaited = (job.inputRequests ?? []).filter((r) => !r.answered).flatMap((r) => r.inputs.map((i) => i.name))
+      if (leadIdle && job.notes?.length) {
+        // Deliver what arrived meanwhile (inputs, request errors); it starts a new run.
         await this.sendNotes(job, threadId)
-        idleSince = null
         waitingOn = ""
         continue
-      } else {
-        // The run ended, but the job is only finished once no delegated subagent is still working
-        // and the lead has stayed idle long enough for a subagent's report to start a new run.
-        const busy = await this.t3.activeSubagents(job.projectId!, threadId)
-        // Inputs the agent asked for and the user's machine hasn't sent yet.
-        const awaited = (job.inputRequests ?? []).filter((r) => !r.answered).flatMap((r) => r.inputs.map((i) => i.name))
-        if (busy.length) {
-          idleSince = null
-          const names = busy.map((b) => b.title).sort().join(", ")
-          if (names !== waitingOn) await this.notify(job, `Waiting on subagents: ${names}`)
-          waitingOn = names
-        } else if (awaited.length || job.expectedDeliveries?.length) {
-          idleSince = null
-          const names = awaited.length ? awaited.join(", ") : "inputs"
-          const stale = (job.inputRequests ?? []).filter((r) => r.sent && !r.answered && Date.now() - r.at >= this.inputWaitMs)
-          if (stale.length && !job.expectedDeliveries?.length) {
-            // The user's machine never answered (offline, an older plugin, or waiting on someone's approval).
-            // Don't hold the thread for the job's whole timeout: let the agent finish without it or say it's blocked.
-            const missing = stale.flatMap((r) => r.inputs.map((i) => `\`${i.name}\``)).join(", ")
-            const note = `The user's machine hasn't sent ${missing} after ${Math.max(1, Math.round(this.inputWaitMs / 60_000))} minutes. Don't wait for it: finish what you can without it, commit, and if the task can't be completed, end your final message with a line starting \`BLOCKED:\` that says exactly what's needed.`
-            await this.update(job, {
-              inputRequests: (job.inputRequests ?? []).map((r) => (stale.includes(r) ? { ...r, answered: true } : r)),
-              notes: [...(job.notes ?? []), note],
-            })
-            await this.notify(job, `No answer from this machine for ${missing}; the agent will continue without it`, true)
-            waitingOn = ""
-            continue
-          }
-          if (`inputs:${names}` !== waitingOn) await this.notify(job, `Waiting for the user's machine to send: ${names}`)
-          waitingOn = `inputs:${names}`
-        } else if (idleSince === null) {
-          idleSince = Date.now()
-        } else if (Date.now() - idleSince >= this.settleMs) {
-          // t3_thread_wait reports the newest run. When that is a subagent's wake-up that T3 cancelled
-          // before it started (the lead was still busy), the lead's own run is still going: keep waiting.
-          const status = await this.t3.finalRunStatus(threadId)
-          if (ACTIVE_STATUSES.includes(status)) {
-            idleSince = null
-          } else {
-            if (status !== "completed") {
-              // Interrupted or failed runs still return whatever the agent committed.
-              await this.notify(job, `T3 run ended with status ${status}; collecting partial results`)
-            }
-            break
-          }
+      } else if (res.resultRun && !awaited.length && !job.expectedDeliveries?.length) {
+        if (res.resultRun.status !== "completed") await this.notify(job, `T3 run ended with status ${res.resultRun.status}; collecting partial results`)
+        await this.update(job, { resultRun: res.resultRun })
+        break
+      } else if (res.resultRun) {
+        const names = awaited.length ? awaited.join(", ") : "inputs"
+        const stale = (job.inputRequests ?? []).filter((r) => r.sent && !r.answered && Date.now() - r.at >= this.inputWaitMs)
+        if (stale.length && !job.expectedDeliveries?.length) {
+          // The user's machine never answered (offline, an older plugin, or waiting on someone's approval).
+          // Don't hold the thread for the job's whole timeout: let the agent finish without it or say it's blocked.
+          const missing = stale.flatMap((r) => r.inputs.map((i) => `\`${i.name}\``)).join(", ")
+          const note = `The user's machine hasn't sent ${missing} after ${Math.max(1, Math.round(this.inputWaitMs / 60_000))} minutes. Don't wait for it: finish what you can without it, commit, and if the task can't be completed, end your final message with a line starting \`BLOCKED:\` that says exactly what's needed.`
+          await this.update(job, {
+            inputRequests: (job.inputRequests ?? []).map((r) => (stale.includes(r) ? { ...r, answered: true } : r)),
+            notes: [...(job.notes ?? []), note],
+          })
+          await this.notify(job, `No answer from this machine for ${missing}; the agent will continue without it`, true)
+          waitingOn = ""
+          continue
         }
-        await new Promise((r) => setTimeout(r, Math.min(5000, this.settleMs)))
+        if (`inputs:${names}` !== waitingOn) await this.notify(job, `Waiting for the user's machine to send: ${names}`)
+        waitingOn = `inputs:${names}`
+        await new Promise((r) => setTimeout(r, this.pollMs))
+      } else if (leadIdle) {
+        // The lead's turn is over, but work it started is still going.
+        const names = await this.busySubagents(job.projectId!, threadId)
+        if (names && names !== waitingOn) await this.notify(job, `Waiting on subagents: ${names}`)
+        waitingOn = names
+      } else if (!res.timedOut) {
+        // No run yet: the thread is still being set up.
+        await new Promise((r) => setTimeout(r, this.pollMs))
       }
 
       // Forward questions; deliver replies.
@@ -1002,92 +1190,159 @@ export class Runner {
         if (asked.has(requestId)) continue
         const question = await this.t3.readPendingRequest(threadId, requestId)
         const payload: QuestionPayload = { requestId, threadId, question }
-        await this.relay.postEvent(job.id, "question", await this.sealEvent(job, "question", payload))
+        try {
+          await this.relay.postEvent(job.id, "question", await this.sealEvent(job, "question", payload))
+        } catch (err) {
+          if (!(err instanceof RelayError) || err.retryable) throw err
+          // The relay won't take it (e.g. too large), now or later.
+          log(`job ${job.id}: question ${requestId} can't be forwarded: ${err.message}`)
+          await this.notify(job, "The agent asked a question that can't be shown here; answer it in T3", true)
+        }
         asked.add(requestId)
         await this.update(job, { askedRequests: [...asked] })
       }
       if (pending.length && !needsInput) {
-        await this.relay.setStatus(job.id, "needs_input")
+        await this.showStatus(job, "running") // in case the relay missed that it started
+        await this.showStatus(job, "needs_input")
         needsInput = true
       }
-      for (const reply of this.replies.get(job.id) ?? []) {
-        if (pending.includes(reply.requestId)) await this.t3.respond(threadId, reply.requestId, reply.answers)
+      for (const reply of [...(job.replies ?? [])]) {
+        if (pending.includes(reply.requestId)) {
+          try {
+            await this.t3.respond(threadId, reply.requestId, reply.answers)
+          } catch (err) {
+            if (!(err instanceof T3ToolError)) throw err
+            await this.notify(job, `T3 didn't accept the answer: ${err.message}. Answer it in T3 instead`, true)
+          }
+        }
+        await this.update(job, { replies: job.replies!.filter((r) => r !== reply) })
       }
-      this.replies.delete(job.id)
       if (needsInput && (await this.pendingQuestions(threadId)).length === 0) {
-        await this.relay.setStatus(job.id, "running")
+        await this.showStatus(job, "running")
         needsInput = false
       }
 
       if (Date.now() > deadline) {
         await this.t3.interrupt(threadId, "handoff job timed out", `handoff-timeout-${job.id}`).catch(() => {})
         await this.notify(job, `Timed out after ${this.config.jobTimeoutMinutes} minutes; collecting partial results`)
+        await this.update(job, { resultRun: { runId: res.runId ?? "", status: "timed_out" } })
         break
       }
     }
-    if (needsInput) await this.relay.setStatus(job.id, "running").catch(() => {})
+    if (needsInput) await this.showStatus(job, "running")
     await this.update(job, { phase: "collecting" })
+  }
+
+  /** Names of the subagents a thread waits on, for progress messages only. */
+  private async busySubagents(projectId: string, threadId: string): Promise<string> {
+    const busy = await this.t3.activeSubagents(projectId, threadId).catch(() => [])
+    return busy.map((b) => b.title).sort().join(", ")
+  }
+
+  /** The commits on `head` that `from` doesn't have. After a history rewrite, commits with the same changes don't count. */
+  private async newCommits(repoDir: string, from: string, head: string): Promise<ResultManifest["commits"]> {
+    if (await gitOk(["merge-base", "--is-ancestor", from, head], { cwd: repoDir })) return commitList(repoDir, `${from}..${head}`)
+    const own = new Set((await git(["rev-list", "--cherry-pick", "--right-only", "--no-merges", `${from}...${head}`], { cwd: repoDir })).split("\n").filter(Boolean))
+    return (await commitList(repoDir, `${from}..${head}`)).filter((c) => own.has(c.sha))
+  }
+
+  /** Bundle `branch`, needing nothing beyond `have` on the other side. */
+  private async bundle(repoDir: string, branch: string, have: string[], path: string): Promise<Uint8Array> {
+    const known: string[] = []
+    for (const commit of new Set(have)) {
+      // Git refuses a bundle with nothing in it, so a commit that already has everything can't be a base.
+      const all = await gitOk(["merge-base", "--is-ancestor", `refs/heads/${branch}`, commit], { cwd: repoDir })
+      if (!all && (await revParse(repoDir, commit))) known.push(`^${commit}`)
+    }
+    await git(["bundle", "create", path, `refs/heads/${branch}`, ...known], { cwd: repoDir })
+    return readFile(path)
+  }
+
+  /** Upload a result. An answer that got lost must not turn a finished job into a failed one. */
+  private async uploadResult(id: string, sealed: Uint8Array): Promise<void> {
+    try {
+      await this.relay.uploadResult(id, sealed)
+    } catch (err) {
+      const there = await this.uploadedResults().catch(() => null)
+      if (!there?.has(id)) throw err
+      log(`job ${id}: the relay already has this result`)
+    }
+  }
+
+  /** Results the relay holds: `true` once the device has confirmed receiving them. */
+  private async uploadedResults(): Promise<Map<string, boolean>> {
+    const [done, delivered] = await Promise.all([this.relay.jobs("done"), this.relay.jobs("delivered")])
+    return new Map([...done.map((j) => [j.id, false] as const), ...delivered.map((j) => [j.id, true] as const)])
   }
 
   private async collectAndUpload(job: LocalJob): Promise<void> {
     const repoDir = job.repoDir!
     const branch = job.branch!
     const snapshot = job.snapshot!
-    const thread = await this.t3.thread(job.threadId!)
+    // Without T3 (it lost the thread, or hasn't answered for hours) the commits still go back.
+    const unreachable = job.resultRun?.status === "unknown"
+    const thread = await this.t3.thread(job.threadId!).catch((err: unknown) => {
+      if (unreachable) return null
+      throw err
+    })
 
     // Commit anything the agent left uncommitted in its worktree.
-    const worktree = thread.worktreePath ?? (await findWorktree(repoDir, branch))
+    const worktree = thread?.worktreePath ?? (await findWorktree(repoDir, branch))
     if (worktree) await this.commitLeftovers(worktree)
 
-    const head = await revParse(repoDir, `refs/heads/${branch}`)
-    const commits = head ? await commitList(repoDir, `${snapshot}..${head}`) : []
+    const head = await this.branchHead(repoDir, branch, worktree)
+    const commits = head ? await this.newCommits(repoDir, snapshot, head) : []
     const diffstat = head && commits.length ? await git(["diff", "--stat", snapshot, head], { cwd: repoDir }) : ""
-    let bundle: Uint8Array = new Uint8Array()
-    if (head && commits.length) {
-      const path = join(this.jobDir(job.id), "result.bundle")
-      await git(["bundle", "create", path, `refs/heads/${branch}`, `^${snapshot}`], { cwd: repoDir })
-      bundle = await readFile(path)
-    }
+    const bundle = head && commits.length ? await this.bundle(repoDir, branch, [snapshot], join(this.jobDir(job.id), "result.bundle")) : new Uint8Array()
 
-    const summary = (await this.t3.finalAssistantText(job.threadId!)) || "(The agent finished without a final message.)"
+    const text = await this.t3.finalAssistantText(job.threadId!).catch((err: unknown) => {
+      if (unreachable) return "(The host lost contact with this T3 thread, so there is no final message. These are the commits on its branch.)"
+      throw err
+    })
+    const summary = text || "(The agent finished without a final message.)"
     // The agent says what it lacks, so the client's agent can send it with a follow-up.
     const missing = parseBlocked(summary)
+    const sentHead = commits.length && head ? head : snapshot
     const manifest: ResultManifest = {
       v: PROTOCOL_VERSION,
       jobId: job.id,
       origin: "handoff",
       sessionId: job.sessionId ?? "",
-      outcome: missing !== null ? "blocked" : (await this.t3.finalRunStatus(job.threadId!)) === "completed" || commits.length > 0 ? "succeeded" : "failed",
+      // How the run ended, not whether it left commits: partial work is not success.
+      outcome: missing !== null ? "blocked" : (job.resultRun?.status ?? "completed") === "completed" ? "succeeded" : "failed",
       ...(missing !== null ? { missing } : {}),
       branch,
       head: commits.length ? head : null,
       snapshot,
+      base: snapshot,
       commits,
       diffstat,
       summary,
       t3: { projectId: job.projectId!, threadId: job.threadId!, threadTitle: job.threadTitle ?? "" },
       // The newest commit the host holds; the next bundle can be incremental against it.
-      knownCommit: commits.length && head ? head : snapshot,
+      knownCommit: sentHead,
     }
     const sealed = await seal(packContainer(manifest, bundle), await this.deviceKey(job.deviceId), this.config.keys, sealContext.result(job.id))
-    await this.relay.uploadResult(job.id, sealed)
-    await this.update(job, { phase: "uploaded" })
-    log(`job ${job.id}: result uploaded (${commits.length} commits, ${sealed.length} bytes)`)
+    await this.uploadResult(job.id, sealed)
     const conversation = Object.values(this.state.conversations).find((c) => c.activeJobId === job.id)
     if (conversation) {
-      // The device is now up to date with this thread; later runs started from T3 are sent as updates.
+      // Later runs started from T3 are sent as updates.
       Object.assign(conversation, {
-        deliveredHead: commits.length && head ? head : snapshot,
-        lastRunId: (await this.t3.thread(job.threadId!)).latestRunId,
+        deliveredHead: sentHead,
+        confirmedHead: snapshot,
+        pending: [{ jobId: job.id, head: sentHead }],
+        lastRunId: job.resultRun?.runId ?? null,
         lastSummaryHash: await sha256Hex(utf8(summary)),
         lastJobId: job.id,
         activeJobId: undefined,
         remoteBusy: false,
         updatedAt: Date.now(),
       })
-      await this.save()
     }
+    await this.update(job, { phase: "uploaded" })
+    log(`job ${job.id}: result uploaded (${commits.length} commits, ${sealed.length} bytes); waiting for the client to confirm it`)
     await rm(join(this.jobDir(job.id), "request.bundle"), { force: true })
+    await rm(join(this.jobDir(job.id), "result.bundle"), { force: true })
   }
 
   // ---------- updates from T3 ----------
@@ -1108,54 +1363,43 @@ export class Runner {
           continue
         }
         const active = conversation.activeJobId ? this.state.jobs[conversation.activeJobId] : undefined
-        if (active && ["claimed", "launched", "collecting"].includes(active.phase)) continue
+        if (active && OPEN_PHASES.includes(active.phase)) continue
         if (Date.now() - conversation.updatedAt > CONVERSATION_TTL_MS) {
           delete this.state.conversations[key]
           await this.save()
           continue
         }
-        const thread = await this.t3.thread(conversation.threadId).catch(() => null)
-        if (!thread) continue
-        const subagents = ACTIVE_STATUSES.includes(thread.status) ? [] : await this.t3.activeSubagents(conversation.projectId, conversation.threadId)
-        const busy = ACTIVE_STATUSES.includes(thread.status) || subagents.length > 0
-        await this.signalActivity(conversation, busy, subagents.map((s) => s.title))
-        // Inputs delivered after the job finished: hand them to the agent once the thread is idle.
-        const noted = busy ? undefined : Object.values(this.state.jobs).find((j) => j.threadId === conversation.threadId && j.notes?.length && !["claimed", "launched", "collecting"].includes(j.phase))
+        const state = await this.t3.wait(conversation.threadId, 1)
+        const busy = state.timedOut
+        await this.signalActivity(conversation, busy, busy && !ACTIVE_STATUSES.includes(state.status))
+        if (busy) continue
+        // Inputs delivered after the job finished: hand them to the agent now that the thread is idle.
+        const noted = Object.values(this.state.jobs).find((j) => j.threadId === conversation.threadId && j.notes?.length && !OPEN_PHASES.includes(j.phase))
         if (noted) {
           await this.sendNotes(noted, conversation.threadId)
           continue
         }
-        if (!thread.latestRunId || thread.latestRunId === conversation.lastRunId || busy) continue
-        // Same settling rule as handoff jobs: a subagent's report can start another run shortly after.
-        const seen = this.settling.get(key)
-        if (!seen || seen.runId !== thread.latestRunId) {
-          this.settling.set(key, { runId: thread.latestRunId, since: Date.now() })
-          continue
-        }
-        if (Date.now() - seen.since < this.settleMs) continue
-        this.settling.delete(key)
-        await this.pushUpdate(conversation, thread)
+        const resend = conversation.resend
+        const run = state.resultRun
+        if (!resend && (!run || run.runId === conversation.lastRunId)) continue
+        const thread = await this.t3.thread(conversation.threadId)
+        await this.pushUpdate(conversation, thread.worktreePath, run ?? null, resend)
       } catch (err) {
         log(`conversation ${conversation.threadId}: ${(err as Error).message}`)
       }
     }
   }
 
-  private settling = new Map<string, { runId: string; since: number }>()
-
   /**
    * Tell the client when a thread it already has results from starts or stops working again
    * (the user replied in T3, or a subagent is still finishing). One event per change.
    */
-  private async signalActivity(conversation: Conversation, busy: boolean, subagents: string[]): Promise<void> {
+  private async signalActivity(conversation: Conversation, busy: boolean, onSubagents: boolean): Promise<void> {
     if (busy === (conversation.remoteBusy ?? false)) return
     conversation.remoteBusy = busy
     await this.save()
-    const message = busy
-      ? subagents.length
-        ? `T3 is still working: ${subagents.sort().join(", ")}`
-        : "T3 is working in the thread"
-      : "T3 stopped working"
+    const names = onSubagents ? await this.busySubagents(conversation.projectId, conversation.threadId) : ""
+    const message = !busy ? "T3 stopped working" : names ? `T3 is still working: ${names}` : "T3 is working in the thread"
     try {
       const payload: StatusPayload = { message, threadId: conversation.threadId, activity: busy ? "busy" : "idle" }
       const sealed = await sealJson(payload, await this.deviceKey(conversation.deviceId), this.config.keys, sealContext.event("status", conversation.lastJobId))
@@ -1165,65 +1409,103 @@ export class Runner {
     }
   }
 
-  private async pushUpdate(conversation: Conversation, thread: { worktreePath: string | null; latestRunId: string | null }): Promise<void> {
+  /** Drop results the device has confirmed; what's left tells which commits it may not have. */
+  private async confirmDeliveries(conversation: Conversation): Promise<string> {
+    if (!conversation.confirmedHead) {
+      // From before confirmations were tracked: the device certainly has what it sent itself.
+      const sent = Object.values(this.state.jobs).filter((j) => j.threadId === conversation.threadId && j.snapshot).sort((a, b) => a.startedAt - b.startedAt).at(-1)
+      conversation.confirmedHead = sent?.snapshot ?? conversation.deliveredHead
+      conversation.pending = [{ jobId: conversation.lastJobId, head: conversation.deliveredHead }]
+    }
+    if (conversation.pending?.length) {
+      const results = await this.uploadedResults()
+      const last = conversation.pending.findLastIndex((p) => results.get(p.jobId))
+      if (last >= 0) {
+        conversation.confirmedHead = conversation.pending[last]!.head
+        conversation.pending = conversation.pending.slice(last + 1)
+      }
+      await this.save()
+    }
+    return conversation.confirmedHead
+  }
+
+  /** Send what happened in a thread since the device last heard about it. */
+  private async pushUpdate(
+    conversation: Conversation,
+    worktree: string | null,
+    run: { runId: string; status: string } | null,
+    resend?: Conversation["resend"],
+  ): Promise<void> {
     const { repoDir, branch } = conversation
-    if (thread.worktreePath) await this.commitLeftovers(thread.worktreePath, "handoff: uncommitted changes from T3")
-    const head = (await revParse(repoDir, `refs/heads/${branch}`)) ?? conversation.deliveredHead
-    const commits = await commitList(repoDir, `${conversation.deliveredHead}..${head}`)
+    if (worktree) await this.commitLeftovers(worktree, "handoff: uncommitted changes from T3")
+    const confirmed = await this.confirmDeliveries(conversation)
+    // A resend starts over from what the device last confirmed.
+    const since = resend ? confirmed : conversation.deliveredHead
+    const head = (await this.branchHead(repoDir, branch, worktree)) ?? since
+    const commits = await this.newCommits(repoDir, since, head)
     const summary = (await this.t3.finalAssistantText(conversation.threadId)) || "(No message from the agent.)"
     const summaryHash = await sha256Hex(utf8(summary))
-    if (!commits.length && summaryHash === conversation.lastSummaryHash) {
+    const runId = run?.runId ?? conversation.lastRunId
+    if (!resend && !commits.length && summaryHash === conversation.lastSummaryHash) {
       // e.g. a queued wake-up that T3 cancelled before it started: nothing new to send.
-      conversation.lastRunId = thread.latestRunId
+      conversation.lastRunId = runId
       await this.save()
       return
     }
 
-    // What the user asked in T3, unless the newest message is one of handoff's own prompts.
+    // What the user asked in T3, unless the newest message is one of handoff's own.
     const asked = await this.t3.lastUserMessage(conversation.threadId)
-    const request = asked && !/^(You are continuing work handed off|Follow-up from the user's opencode session)/.test(asked) && !asked.startsWith(NOTE_PREFIX) ? asked : undefined
+    const request = asked && !isHandoffPrompt(asked) && !asked.startsWith(NOTE_PREFIX) ? asked : undefined
     const missing = parseBlocked(summary)
-    const id = ulid()
+    const id = resend ? resend.id : conversation.outgoing?.runId === runId ? conversation.outgoing.id : ulid()
+    if (!resend) conversation.outgoing = { id, runId }
+    await this.save()
     await this.relay.createJob(id, conversation.deviceId)
     const dir = this.jobDir(id)
     await mkdir(dir, { recursive: true, mode: 0o700 })
-    let bundle: Uint8Array = new Uint8Array()
-    if (commits.length) {
-      const path = join(dir, "result.bundle")
-      await git(["bundle", "create", path, `refs/heads/${branch}`, `^${conversation.deliveredHead}`], { cwd: repoDir })
-      bundle = await readFile(path)
-    }
+    const bundle = commits.length ? await this.bundle(repoDir, branch, resend ? resend.have : [confirmed], join(dir, "result.bundle")) : new Uint8Array()
     const manifest: ResultManifest = {
       v: PROTOCOL_VERSION,
       jobId: id,
       origin: "host",
       sessionId: conversation.sessionId,
       parentJobId: conversation.lastJobId,
+      ...(resend ? { replaces: resend.replaces } : {}),
       ...(request ? { request } : {}),
-      outcome: missing !== null ? "blocked" : "succeeded",
+      outcome: missing !== null ? "blocked" : !run || run.status === "completed" ? "succeeded" : "failed",
       ...(missing !== null ? { missing } : {}),
       branch,
       head: commits.length ? head : null,
-      snapshot: conversation.deliveredHead,
+      snapshot: since,
+      base: confirmed,
       commits,
-      diffstat: commits.length ? await git(["diff", "--stat", conversation.deliveredHead, head], { cwd: repoDir }) : "",
+      diffstat: commits.length ? await git(["diff", "--stat", since, head], { cwd: repoDir }) : "",
       summary,
       t3: { projectId: conversation.projectId, threadId: conversation.threadId, threadTitle: conversation.threadTitle },
-      knownCommit: head,
+      knownCommit: commits.length ? head : since,
     }
     const key = await this.deviceKey(conversation.deviceId)
-    await this.relay.uploadResult(id, await seal(packContainer(manifest, bundle), key, this.config.keys, sealContext.result(id)))
+    await this.uploadResult(id, await seal(packContainer(manifest, bundle), key, this.config.keys, sealContext.result(id)))
     Object.assign(conversation, {
-      deliveredHead: head,
-      lastRunId: thread.latestRunId,
+      ...(commits.length ? { deliveredHead: head } : {}),
+      pending: [...(conversation.pending ?? []), { jobId: id, head: commits.length ? head : since }],
+      outgoing: undefined,
+      // Another request may have arrived meanwhile.
+      ...(conversation.resend === resend ? { resend: undefined } : {}),
+      lastRunId: runId,
       lastSummaryHash: summaryHash,
       lastJobId: id,
       updatedAt: Date.now(),
     })
     await this.save()
     await rm(dir, { recursive: true, force: true })
-    log(`conversation ${conversation.threadId}: sent update ${id} (${commits.length} commits)`)
+    log(`conversation ${conversation.threadId}: sent update ${id} (${commits.length} commits); waiting for the client to confirm it`)
   }
+}
+
+/** T3 says the thread doesn't exist (any more), as opposed to not answering. */
+function threadGone(err: unknown): boolean {
+  return err instanceof T3ToolError && /thread_not_found|thread\b.* not found/i.test(err.message)
 }
 
 async function pathExists(path: string): Promise<boolean> {
